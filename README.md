@@ -12,10 +12,14 @@ It doesn't replace AC's AI driver, because the game doesn't allow that. Instead 
 - **Fewer crashes:** cars lift or brake early when closing too fast, and slow down and steer around spun or stopped cars.
 - **Side by side:** both cars hold a little room instead of squeezing into each other.
 - **Protects the player:** every AI car gives your car extra room (adjustable) and brakes earlier behind you.
+- **Corners:** a car won't dive into a gap that closes at the next corner. If it's alongside on the side where the track runs out, it backs out and tucks in behind. Cars keep a sensible gap into braking zones and only rejoin the racing line when that lane is free.
+- **Blue flags:** lapped cars move over and let the leaders through. A Gentleman moves over at once, a Hothead makes them wait a few seconds. Leaders lap backmarkers without a fight, and nobody defends against a car that's lapping them.
+- **Pit stops:** a car slowing for the pit entry isn't mistaken for a crashed car.
+- **Rain:** in the wet, drivers brake earlier, keep more distance and wait longer to pass. Safe drivers adapt most, and nervous drivers make more mistakes.
 
 **Driver personalities**
 
-Every AI driver gets a lasting personality, tied to their driver name, so the same driver acts the same way in every race. There are 15 types:
+Every AI driver gets a lasting personality, tied to their driver name, so the same driver acts the same way in every race. Content Manager may add the AI level to names ("Jean Ogier (93%)"); that part is ignored, so a driver keeps their personality when their level changes. Content Manager also picks random names for each race, so a driver only comes back when Content Manager reuses the name. There are 15 types:
 
 | Type | Style |
 |---|---|
@@ -68,7 +72,20 @@ Needs Custom Shaders Patch (built and tested on 0.3.2-preview2). Works in offlin
 ## The window
 
 - **Drivers tab:** every AI driver in race order, with their type, what they're doing right now and their mistakes. Hover over a name to see all their traits. **Reshuffle personalities** hands out new ones.
+- **Debug tab:** what the app is doing with every car right now ("overtaking on the left", "letting faster car by", "backing out, no room at the corner"), its line, throttle limit, aggression and following distance. Tick **Show each car's plan above it on track** to see the same as labels above the cars.
 - **Settings tab:** each feature can be switched on or off, and there are sliders for AI strength, aggression, following distance, extra room around the player and mistake frequency. Untick **Enabled** to give the cars back to the stock AI.
+
+## Tests
+
+`tests/` holds an offline harness: it runs the app on [fengari](https://github.com/fengari-lua/fengari) (Lua in JavaScript) against mocked CSP functions and a simple simulated race. It checks a 16-car race with the UI, the start, a stalled car, blue flags, passing the player, autopilot, a car entering the pits, rain, driver names, personality variety and handing cars back to the stock AI.
+
+```
+cd tests
+npm install
+npm test
+```
+
+The simulated cars are a rough stand-in for AC's AI, so passing tests mean the app makes sensible decisions, not that AC's real AI reacts exactly the same way.
 
 ## License
 

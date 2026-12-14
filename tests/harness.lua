@@ -1,0 +1,510 @@
+-- Offline test harness for Human AI.
+-- Mocks the parts of the CSP Lua API the app uses, simulates a simple race (a 2 km track with
+-- three corners, cars with a crude version of AC's own AI), runs the app on it and checks results.
+-- This catches Lua errors, bad values sent to the game and logic bugs. It is a rough model:
+-- it can't tell how AC's real AI reacts to the app, only that the app asks for sensible things.
+
+local APP = APP_PATH
+local ONLY = ONLY_SCENARIO or ''
+
+-- vectors and colors -----------------------------------------------------------
+local vmt = {}
+vmt.__index = vmt
+vmt.__add = function(a, b) return vec3(a.x + b.x, a.y + b.y, a.z + b.z) end
+function vec3(x, y, z) return setmetatable({ x = x or 0, y = y or 0, z = z or 0 }, vmt) end
+function vec2(x, y) return { x = x or 0, y = y or 0 } end
+function rgbm(r, g, b, m) return { r = r, g = g, b = b, mult = m } end
+
+local function finite(v) return type(v) == 'number' and v == v and v ~= math.huge and v ~= -math.huge end
+
+-- world ------------------------------------------------------------------------
+local W  -- current world, rebuilt per scenario
+
+local TRACK_L = 2000
+local CORNERS = { { apex = 350, dir = -1 }, { apex = 950, dir = 1 }, { apex = 1550, dir = 1 } }
+local V_APEX = 24
+
+local function fwd(a, b)  -- forward distance from a to b along the loop, 0..L
+  return (b - a) % TRACK_L
+end
+local function signedWrap(x)
+  x = x % TRACK_L
+  if x > TRACK_L / 2 then x = x - TRACK_L end
+  return x
+end
+
+local function lineBias(s)  -- where the racing line sits relative to the track centre
+  local b = 0
+  for _, c in ipairs(CORNERS) do
+    local d = math.abs(signedWrap(s - c.apex))
+    b = b + c.dir * 4 * math.max(0, 1 - d / 100)
+  end
+  return b
+end
+
+local function sidesAt(s)  -- distance from the racing line to the left and right edge
+  local b = lineBias(s)
+  return 6 + b, 6 - b
+end
+
+local function allowedSpeed(s)
+  local v = 1e9
+  for _, c in ipairs(CORNERS) do
+    local d = fwd(s, c.apex)
+    if d > TRACK_L - 30 then d = 0 end  -- just past the apex
+    v = math.min(v, math.sqrt(V_APEX * V_APEX + 2 * 8 * math.max(0, d - 10)))
+  end
+  return v
+end
+
+-- mocked CSP API -----------------------------------------------------------------
+local function check(cond, msg) if not cond then error(msg, 2) end end
+
+local function physCall(name, i, ...)
+  check(type(i) == 'number' and i >= 0 and i < W.n, name .. ': bad car index ' .. tostring(i))
+  local args = { ... }
+  for k = 1, select('#', ...) do
+    local a = args[k]
+    if type(a) == 'number' then check(finite(a), name .. ': non-finite value for car ' .. i) end
+  end
+  W.touched[i] = true
+  W.calls[name] = (W.calls[name] or 0) + 1
+  return W.cars[i]
+end
+
+physics = {
+  allowed = function() return true end,
+  setAILevel = function(i, v) physCall('setAILevel', i, v).ctrlLevel = v end,
+  setAIAggression = function(i, v) check(v >= 0 and v <= 1, 'aggression out of range'); physCall('setAIAggression', i, v).ctrlAggr = v end,
+  setAICaution = function(i, v) check(v >= 0 and v <= 16, 'caution out of range'); physCall('setAICaution', i, v).ctrlCaution = v end,
+  setAIThrottleLimit = function(i, v) check(v >= 0 and v <= 1, 'throttle limit out of range'); physCall('setAIThrottleLimit', i, v).ctrlThrottle = v end,
+  setAIStopCounter = function(i, t) physCall('setAIStopCounter', i, t).stopCounter = t end,
+  setAISplineOffset = function(i, o, aw) local c = physCall('setAISplineOffset', i, o); check(o == 0, 'only 0 expected'); c.ctrlOffset = nil end,
+  setAISplineAbsoluteOffset = function(i, o, aw) physCall('setAISplineAbsoluteOffset', i, o).ctrlOffset = o end,
+  setAIBrakeHint = function(i, v) check(v > 0.5 and v < 1.5, 'brake hint out of range: ' .. v); physCall('setAIBrakeHint', i, v).ctrlBrake = v end,
+  setAIBrakeMistake = function(i, t) physCall('setAIBrakeMistake', i, t).mistakeT = t end,
+  setAITractionMistake = function(i, t, sev) physCall('setAITractionMistake', i, t, sev).mistakeT = t end,
+}
+
+ac = {
+  SessionType = { Undefined = 0, Practice = 1, Qualify = 2, Race = 3, Hotlap = 4 },
+  storage = function(layout, prefix)
+    local t = {}
+    for k, v in pairs(layout) do t[k] = v end
+    for k, v in pairs(W.cfg or {}) do t[k] = v end
+    W.cfgTable = t
+    return t
+  end,
+  getSim = function() return W.sim end,
+  getCar = function(i) return W.cars[i] end,
+  getDriverName = function(i) return W.cars[i] and W.cars[i].name end,
+  worldCoordinateToTrack = function(pos)
+    local l, r = sidesAt(pos.z)
+    local x = pos.x < 0 and pos.x / l or pos.x / r
+    return vec3(x, 0, pos.z / TRACK_L)
+  end,
+  getTrackAISplineSides = function(p) local l, r = sidesAt((p % 1) * TRACK_L); return vec2(l, r) end,
+  getTrackUpcomingTurn = function(i)
+    local car = W.cars[i]
+    local s = car.s % TRACK_L
+    local best, dir = 1e9, 0
+    for _, c in ipairs(CORNERS) do
+      local d = fwd(s, c.apex - 60)
+      local inCorner = fwd(c.apex - 60, s) < 80
+      if not inCorner and d < best then best, dir = d, c.dir end
+    end
+    return vec2(best, 90 * dir)
+  end,
+  INIConfig = { carData = function(i, f) return { get = function(self, s, k, d) return d end } end },
+}
+
+local uiStub = {
+  slider = function(label, v) return v, false end,
+  checkbox = function() return false end,
+  button = function() return false end,
+  itemHovered = function() return true end,
+  setTooltip = function(t) check(type(t) == 'string', 'tooltip must be a string'); W.tooltips = W.tooltips + 1 end,
+  text = function(t) check(type(t) == 'string', 'ui.text needs a string') end,
+  textWrapped = function(t) check(type(t) == 'string', 'ui.textWrapped needs a string') end,
+  textColored = function(t, c) check(type(t) == 'string' and type(c) == 'table', 'ui.textColored needs text and color') end,
+  tabBar = function(id, fn) fn() end,
+  tabItem = function(label, fn) fn() end,
+}
+ui = setmetatable(uiStub, { __index = function() return function() end end })
+
+render = {
+  debugText = function(pos, text, col, scale)
+    check(type(pos) == 'table' and finite(pos.x) and finite(pos.y) and finite(pos.z), 'debugText: bad position')
+    check(type(text) == 'string', 'debugText: text must be a string')
+    W.labels = W.labels + 1
+  end,
+}
+
+-- car model ------------------------------------------------------------------------
+local function newCar(i, spec)
+  local car = {
+    index = i, name = spec.name or ('Driver ' .. i),
+    s = spec.s or 0, lat = spec.lat or 0, v = spec.v or 0,
+    vmax = spec.vmax or 60, level = spec.level or 0.9,
+    player = spec.player or false, stop = spec.stop or false, pitSpeed = spec.pitSpeed,
+    ctrlThrottle = 1, stopCounter = 0, ctrlCaution = 1,
+    -- fields the app reads
+    isActive = true, isRetired = false, isInPitlane = false, isInPit = false,
+    isAIControlled = spec.autopilot or not spec.player, isUserControlled = spec.player and not spec.autopilot or false,
+    isAIGoingToPits = spec.pitSpeed ~= nil, isRequestingPitStop = false,
+    aabbSize = vec3(1.9, 1.3, 4.5),
+    aiLevel = spec.player and -1 or (spec.level or 0.9), aiAggression = spec.player and -1 or 0.5,
+    collidedWith = -1, gas = 0, brake = 0, racePosition = i + 1, lapCount = 0,
+  }
+  return car
+end
+
+local function updateCarFields(car)
+  local sp = car.s % TRACK_L
+  car.splinePosition = sp / TRACK_L
+  car.lapCount = math.max(0, math.floor(car.s / TRACK_L))
+  car.position = vec3(car.lat, 0, sp)
+  car.speedKmh = car.v * 3.6
+end
+
+local function stepCars(dt)
+  for i = 0, W.n - 1 do
+    local car = W.cars[i]
+    local level = car.ctrlLevel or car.level
+    local target = math.min(car.vmax * level, allowedSpeed(car.s % TRACK_L))
+    if car.stop then target = 0 end
+    if car.pitSpeed then target = math.min(target, car.pitSpeed) end
+    -- crude stand-in for AC's own awareness: match the speed of a car just ahead in the same lane
+    for j = 0, W.n - 1 do
+      local o = W.cars[j]
+      if j ~= i then
+        local d = signedWrap(o.s - car.s)
+        if d > 0 and d < 10 * car.ctrlCaution and math.abs(o.lat - car.lat) < 2.2 then
+          target = math.min(target, o.v)
+        end
+      end
+    end
+    local accel
+    if car.stopCounter > 0 then
+      car.stopCounter = car.stopCounter - dt
+      accel = -9
+    elseif car.v < target then
+      accel = 4 * (car.player and 1 or car.ctrlThrottle)
+    else
+      accel = -math.min(9, (car.v - target) / dt)
+    end
+    car.gas = accel > 0 and 1 or 0
+    car.brake = accel < -1 and 1 or 0
+    car.v = math.max(0, car.v + accel * dt)
+    car.s = car.s + car.v * dt
+    -- lateral: the app's line if it set one, otherwise the racing line
+    local l, r = sidesAt(car.s % TRACK_L)
+    local latTarget = car.player and (car.playerLat or 0) or (car.ctrlOffset or 0)
+    local dl = latTarget - car.lat
+    car.lat = car.lat + math.max(-3 * dt, math.min(3 * dt, dl))
+    car.lat = math.max(-l + 1, math.min(r - 1, car.lat))
+    car.collidedWith = -1
+  end
+  -- contacts
+  for i = 0, W.n - 1 do
+    for j = i + 1, W.n - 1 do
+      local a, b = W.cars[i], W.cars[j]
+      local d = signedWrap(b.s - a.s)
+      local key = i .. '-' .. j
+      if math.abs(d) < 4.5 and math.abs(a.lat - b.lat) < 1.9 then
+        if not W.inContact[key] then
+          W.contacts = W.contacts + 1
+          W.contactLog[#W.contactLog + 1] = string.format('t=%.1f %s / %s', W.sim.time, a.name, b.name)
+        end
+        W.inContact[key] = true
+        a.collidedWith, b.collidedWith = j + 1, i + 1
+        local back, front = a, b
+        if d < 0 then back, front = b, a end
+        back.v = math.min(back.v, front.v)
+        back.s = front.s - 4.5
+      else
+        W.inContact[key] = nil
+      end
+    end
+  end
+  -- race order
+  local order = {}
+  for i = 0, W.n - 1 do order[#order + 1] = W.cars[i] end
+  table.sort(order, function(x, y) return x.s > y.s end)
+  for k, car in ipairs(order) do car.racePosition = k end
+  for i = 0, W.n - 1 do updateCarFields(W.cars[i]) end
+end
+
+-- world setup and running ------------------------------------------------------------
+local function newWorld(specs, opts)
+  opts = opts or {}
+  W = {
+    n = #specs, cars = {}, touched = {}, calls = {}, contacts = 0, contactLog = {}, inContact = {},
+    labels = 0, tooltips = 0, cfg = opts.cfg,
+    sim = {
+      carsCount = #specs, isOnlineRace = false, isReplayActive = false, isPaused = false,
+      raceSessionType = opts.session or 3, isSessionStarted = false, currentSessionIndex = 0,
+      trackLengthM = TRACK_L, rainWetness = opts.wet or 0, rainWater = opts.wet or 0, time = 0,
+    },
+    startAt = opts.startAt or 1,
+  }
+  for k, spec in ipairs(specs) do
+    W.cars[k - 1] = newCar(k - 1, spec)
+    updateCarFields(W.cars[k - 1])
+  end
+  __HUMANAI_TEST = {}
+  script = {}
+  local chunk = assert(loadfile(APP))
+  chunk()
+  W.hook = __HUMANAI_TEST
+  return W
+end
+
+local function run(seconds, dt, each)
+  dt = dt or 0.05
+  local steps = math.floor(seconds / dt + 0.5)
+  for k = 1, steps do
+    W.sim.time = W.sim.time + dt
+    if W.sim.time >= W.startAt then W.sim.isSessionStarted = true end
+    script.update(dt)
+    if W.sim.isSessionStarted then stepCars(dt) end
+    if each then each(k * dt) end
+  end
+end
+
+local function appCars() return W.hook.cars() end
+
+-- race metrics: AI distance covered and position swaps between AI cars
+local function raceMetrics()
+  local dist = 0
+  for i = 1, W.n - 1 do dist = dist + W.cars[i].s end
+  return dist / (W.n - 1)
+end
+local function countPasses(prevOrder)
+  local order = {}
+  for i = 0, W.n - 1 do order[i] = W.cars[i].racePosition end
+  local swaps = 0
+  if prevOrder then
+    for i = 1, W.n - 1 do if order[i] < prevOrder[i] then swaps = swaps + (prevOrder[i] - order[i]) end end
+  end
+  return order, swaps
+end
+
+-- scenarios ----------------------------------------------------------------------------
+local results, failures = {}, 0
+local function scenario(name, fn)
+  if ONLY ~= '' and ONLY ~= name then return end
+  local ok, err = pcall(fn)
+  if ok then
+    print(string.format('PASS  %s', name))
+  else
+    failures = failures + 1
+    print(string.format('FAIL  %s\n      %s', name, tostring(err)))
+  end
+end
+
+local function gridSpecs(n, playerSlot)
+  local names = { 'Jean Ogier (93%)', 'Russell Gill (89%)', 'Eleonora Gecchele (87%)', 'Maximilian Koch (90%)',
+    'Dani Marti (92%)', 'Jorgen Thunstrom (91%)', 'Andreas Aasen (88%)', 'Juha-Pekka Laivola (93%)',
+    'Lena Brandt (90%)', 'Marco Vitale (89%)', 'Sofia Lind (91%)', 'Tom Hayes (88%)', 'Akira Sato (92%)',
+    'Paula Ruiz (90%)', 'Ivan Petrov (87%)', 'Nina Kowalski (93%)' }
+  local specs = {}
+  for k = 0, n - 1 do
+    local row = math.floor(k / 2)
+    specs[#specs + 1] = {
+      name = (k == playerSlot) and 'Player' or names[k % #names + 1],
+      s = -12 - row * 8, lat = (k % 2 == 0) and -2 or 2, v = 0,
+      vmax = 58 + (k * 7 % 5), level = 0.87 + (k * 3 % 7) * 0.01,
+      player = k == playerSlot,
+    }
+  end
+  -- the harness expects the player as car 0, like AC
+  if playerSlot and playerSlot ~= 0 then specs[1], specs[playerSlot + 1] = specs[playerSlot + 1], specs[1] end
+  return specs
+end
+
+scenario('smoke race with UI', function()
+  newWorld(gridSpecs(16, 7), { cfg = { debugLabels = true } })
+  local movingAt8 = nil
+  local order, passes = nil, 0
+  run(180, 0.05, function(t)
+    local sw
+    order, sw = countPasses(order)
+    passes = passes + sw
+    if math.floor(t * 20) % 40 == 0 then windowMain(0.05); draw3D() end
+    if not movingAt8 and t > W.startAt + 8 then
+      local slow = 0
+      for i = 1, W.n - 1 do if W.cars[i].v < 12 then slow = slow + 1 end end
+      movingAt8 = slow
+    end
+  end)
+  local withApp, distApp, passesApp = W.contacts, raceMetrics(), passes
+  check(W.labels > 0, 'no 3D labels drawn')
+  check(W.tooltips > 0, 'no tooltips drawn')
+  check(movingAt8 == 0, movingAt8 .. ' cars still crawling 8 s after the start')
+  local plans = {}
+  for _, c in pairs(appCars()) do plans[c.plan] = true end
+
+  newWorld(gridSpecs(16, 7), { cfg = { enabled = false } })
+  order, passes = nil, 0
+  run(180, 0.05, function() local sw; order, sw = countPasses(order); passes = passes + sw end)
+  local baseline = W.contacts
+  print(string.format('      contacts in 3 min: %d with the app, %d with stock AI model', withApp, baseline))
+  print(string.format('      average AI distance: %.0f m with the app, %.0f m stock (%.1f%%)', distApp, raceMetrics(), distApp / raceMetrics() * 100))
+  print(string.format('      places gained by overtaking: %d with the app, %d stock', passesApp, passes))
+  check(distApp > raceMetrics() * 0.97, 'the app makes the AI noticeably slower')
+  check(withApp <= baseline, 'more contacts with the app than without')
+end)
+
+scenario('start: no pile-up in the first 20 s', function()
+  newWorld(gridSpecs(16, 7))
+  run(21, 0.05, function(t)
+    if ONLY ~= '' and t > 11.9 and t < 16.0 and math.floor(t * 20 + 0.5) % 5 == 0 then
+      local line = string.format('  t=%5.2f', t)
+      for i = 0, W.n - 1 do
+        local car, c = W.cars[i], appCars()[i]
+        if car.name:find('Marco') or car.name:find('Andreas') or car.name:find('Player') then
+          line = line .. string.format(' | %s s=%.0f v=%.1f lat=%+.1f thr=%.2f %s', car.name:sub(1, 4), car.s, car.v, car.lat,
+            car.ctrlThrottle, c and c.plan or '')
+        end
+      end
+      print(line)
+    end
+  end)
+  check(W.contacts == 0, W.contacts .. ' contacts at the start: ' .. table.concat(W.contactLog, '; '))
+end)
+
+scenario('stopped car is avoided', function()
+  newWorld({
+    { name = 'Player', s = -800, v = 20, vmax = 25, player = true },
+    { name = 'Stalled Car', s = 600, v = 0, stop = true },
+    { name = 'Fast Car', s = 380, v = 30, vmax = 62, level = 1 },
+  })
+  local sawPlan = false
+  run(40, 0.05, function() if appCars()[2] and appCars()[2].plan == 'avoiding stopped car' then sawPlan = true end end)
+  check(W.contacts == 0, 'hit the stopped car: ' .. table.concat(W.contactLog, '; '))
+  check(sawPlan, 'never planned to avoid the stopped car')
+  check(W.cars[2].s > W.cars[1].s, 'never got past the stopped car')
+end)
+
+scenario('backmarker lets the leader by (blue flag)', function()
+  newWorld({
+    { name = 'Player', s = -300, v = 20, vmax = 22, player = true },
+    { name = 'Leader', s = 3 * TRACK_L + 1100, v = 40, vmax = 70, level = 1 },
+    { name = 'Backmarker', s = 2 * TRACK_L + 1350, v = 30, vmax = 52, level = 0.88 },
+  })
+  -- make the backmarker the hardest case: a strong defender
+  run(0.5, 0.05)
+  local bm = appCars()[2]
+  bm.p.defending, bm.p.blueDelay, bm.p.archetype = 0.95, 1.0, 'Defender'
+  local sawYield, defendedLeader, passed = false, false, false
+  run(150, 0.05, function(t)
+    local c = appCars()[2]
+    if c.mood == 'letting by' then sawYield = true end
+    local gap = signedWrap(W.cars[2].s - W.cars[1].s)
+    if ONLY ~= '' and math.floor(t * 20 + 0.5) % 20 == 0 then  -- trace when run on its own
+      local l, b = W.cars[1], W.cars[2]
+      print(string.format('  t=%5.1f gap=%6.1f  leader v=%4.1f lat=%+.1f [%s]  back v=%4.1f lat=%+.1f [%s] blue=%.1f',
+        t, gap, l.v, l.lat, appCars()[1].plan, b.v, b.lat, c.plan, c.blueTimer))
+    end
+    if c.mood == 'defending' and gap > 0 and gap < 60 then defendedLeader = true end
+    if gap < -10 then passed = true end
+  end)
+  check(sawYield, 'backmarker never moved over')
+  check(not defendedLeader, 'backmarker defended against the leader who was lapping it')
+  check(passed, 'leader never got past the backmarker')
+  check(W.contacts == 0, 'contact while lapping: ' .. table.concat(W.contactLog, '; '))
+end)
+
+scenario('player gets extra room when passed', function()
+  newWorld({
+    { name = 'Player', s = 420, v = 30, vmax = 40, player = true },
+    { name = 'Quick AI', s = 200, v = 40, vmax = 64, level = 1 },
+  })
+  local minGap, passed = 1e9, false
+  run(90, 0.05, function()
+    local a, p = W.cars[1], W.cars[0]
+    local d = signedWrap(a.s - p.s)
+    if math.abs(d) < 5 then minGap = math.min(minGap, math.abs(a.lat - p.lat)) end
+    if d > 10 then passed = true end
+  end)
+  check(W.contacts == 0, 'AI touched the player: ' .. table.concat(W.contactLog, '; '))
+  check(passed, 'AI never passed the slow player')
+  print(string.format('      closest side-by-side lateral distance to player: %.2f m (car width 1.9 m)', minGap))
+  check(minGap >= 1.9 + 0.5, 'passed the player too tightly')
+end)
+
+scenario('autopilot player car is never controlled', function()
+  local specs = gridSpecs(6, 0)
+  specs[1].autopilot = true
+  newWorld(specs)
+  run(30, 0.05)
+  check(not W.touched[0], 'the app sent commands to the player car')
+end)
+
+scenario('car slowing for the pits is not treated as a crash', function()
+  newWorld({
+    { name = 'Player', s = -900, v = 20, vmax = 22, player = true },
+    { name = 'Pitting Car', s = 520, v = 20, vmax = 50, pitSpeed = 5 },
+    { name = 'Follower', s = 420, v = 25, vmax = 60, level = 0.95 },
+  })
+  local swerved = false
+  run(40, 0.05, function() if appCars()[2] and appCars()[2].plan == 'avoiding stopped car' then swerved = true end end)
+  check(not swerved, 'swerved around a car that was only heading for the pits')
+  check(W.contacts == 0, 'contact behind the pitting car: ' .. table.concat(W.contactLog, '; '))
+end)
+
+scenario('rain: earlier braking and more distance', function()
+  local function measure(wet)
+    newWorld({ { name = 'Player', s = -900, v = 20, player = true }, { name = 'Jean Ogier', s = 100, v = 30 } }, { wet = wet })
+    run(10, 0.05)
+    return W.cars[1].ctrlBrake, W.cars[1].ctrlCaution
+  end
+  local dryB, dryC = measure(0)
+  local wetB, wetC = measure(1)
+  print(string.format('      brake hint dry %.4f wet %.4f, caution dry %.2f wet %.2f', dryB, wetB, dryC, wetC))
+  check(wetB < dryB, 'does not brake earlier in the wet')
+  check(wetC > dryC, 'does not keep more distance in the wet')
+end)
+
+scenario('names: level suffix does not change the personality', function()
+  newWorld({ { name = 'Player', player = true } })
+  local clean = W.hook.cleanName
+  check(clean('Jean Ogier (93%)') == 'Jean Ogier', 'suffix not stripped: ' .. clean('Jean Ogier (93%)'))
+  check(clean('Jean Ogier') == 'Jean Ogier', 'plain name changed')
+  check(clean('Team (B) Driver') == 'Team (B) Driver', 'other brackets removed')
+  local function archetypeFor(name)
+    newWorld({ { name = 'Player', s = -500, player = true }, { name = name, s = 100 } })
+    run(0.2, 0.05)
+    local c = appCars()[1]
+    return c.p.archetype .. string.format('/%.4f', c.p.aggr)
+  end
+  check(archetypeFor('Jean Ogier (93%)') == archetypeFor('Jean Ogier (88%)'), 'personality changed with the level suffix')
+end)
+
+scenario('variety: personalities spread across types', function()
+  local first = { 'Anna', 'Ben', 'Carla', 'Dev', 'Eli', 'Fay', 'Gus', 'Hana', 'Ivo', 'Jo' }
+  local last = { 'Moreau', 'Silva', 'Nakamura', 'Okafor' }
+  local specs = { { name = 'Player', s = -900, player = true } }
+  for a = 1, #first do for b = 1, #last do specs[#specs + 1] = { name = first[a] .. ' ' .. last[b], s = #specs * 30 } end end
+  newWorld(specs)
+  run(0.2, 0.05)
+  local seen, count = {}, 0
+  for _, c in pairs(appCars()) do if not seen[c.p.archetype] then seen[c.p.archetype] = true; count = count + 1 end end
+  print(string.format('      %d drivers got %d of %d types', #specs - 1, count, #W.hook.archetypes))
+  check(count >= 12, 'only ' .. count .. ' different types')
+end)
+
+scenario('disabling hands cars back to stock AI', function()
+  newWorld(gridSpecs(6, 0))
+  run(30, 0.05)
+  W.cfgTable.enabled = false
+  run(1, 0.05)
+  for i = 1, W.n - 1 do
+    local car = W.cars[i]
+    check(car.ctrlThrottle == 1 and car.ctrlOffset == nil and car.ctrlCaution == 1, 'car ' .. i .. ' not restored')
+  end
+end)
+
+print(failures == 0 and 'All scenarios passed.' or (failures .. ' scenario(s) failed.'))
+TEST_FAILURES = failures

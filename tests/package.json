@@ -1,0 +1,7 @@
+{
+  "name": "humanai-tests",
+  "private": true,
+  "description": "Offline test harness for the Human AI Assetto Corsa app",
+  "scripts": { "test": "node run.js" },
+  "dependencies": { "fengari": "0.1.4" }
+}
