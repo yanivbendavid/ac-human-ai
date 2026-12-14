@@ -327,10 +327,24 @@ scenario('smoke race with UI', function()
   newWorld(gridSpecs(16, 7), { cfg = { debugLabels = true } })
   local movingAt8 = nil
   local order, passes = nil, 0
+  local lifted, samples, forced, why, optional = 0, 0, 0, {}, 0
   run(180, 0.05, function(t)
     local sw
     order, sw = countPasses(order)
     passes = passes + sw
+    if t > W.startAt + 40 then  -- after the start phase: how often does the app hold cars back?
+      for i = 1, W.n - 1 do
+        samples = samples + 1
+        if W.cars[i].ctrlThrottle < 0.9 then
+          lifted = lifted + 1
+          local r = appCars()[i] and appCars()[i].liftWhy or '?'
+          why[r] = (why[r] or 0) + 1
+          -- lifts that are the app's own choice, not emergencies or the player's safety margin
+          if not (r == 'emergency braking' or r:find('you') or r:find('stopped') or r == 'recovering') then optional = optional + 1 end
+        end
+        if W.cars[i].stopCounter > 0 then forced = forced + 1 end
+      end
+    end
     if math.floor(t * 20) % 40 == 0 then windowMain(0.05); draw3D() end
     if not movingAt8 and t > W.startAt + 8 then
       local slow = 0
@@ -339,6 +353,11 @@ scenario('smoke race with UI', function()
     end
   end)
   local withApp, distApp, passesApp = W.contacts, raceMetrics(), passes
+  print(string.format('      after the start: throttle cut %.1f%% of the time, forced braking %.1f%%', lifted / samples * 100, forced / samples * 100))
+  local parts = {}
+  for r, n in pairs(why) do parts[#parts + 1] = string.format('%s %.1f%%', r, n / samples * 100) end
+  table.sort(parts)
+  if #parts > 0 then print('      lift reasons: ' .. table.concat(parts, ', ')) end
   check(W.labels > 0, 'no 3D labels drawn')
   check(W.tooltips > 0, 'no tooltips drawn')
   check(movingAt8 == 0, movingAt8 .. ' cars still crawling 8 s after the start')
@@ -354,16 +373,21 @@ scenario('smoke race with UI', function()
   print(string.format('      places gained by overtaking: %d with the app, %d stock', passesApp, passes))
   check(distApp > raceMetrics() * 0.97, 'the app makes the AI noticeably slower')
   check(withApp <= baseline, 'more contacts with the app than without')
+  -- the stock AI stand-in here only matches speed with a car just ahead, so it rear-ends a lot
+  -- (see the stock contact count); emergency braking covers for that and is not counted
+  print(string.format('      optional lifts (passing, side by side, corners): %.1f%% of the time', optional / samples * 100))
+  check(optional / samples < 0.04, string.format('the app lifts on its own %.1f%% of the time while racing', optional / samples * 100))
+  check(forced / samples < 0.05, string.format('the app forces braking %.1f%% of the time while racing', forced / samples * 100))
 end)
 
 scenario('start: no pile-up in the first 20 s', function()
   newWorld(gridSpecs(16, 7))
   run(21, 0.05, function(t)
-    if ONLY ~= '' and t > 11.9 and t < 16.0 and math.floor(t * 20 + 0.5) % 5 == 0 then
+    if ONLY ~= '' and t > 13.0 and t < 15.6 and math.floor(t * 20 + 0.5) % 2 == 0 then
       local line = string.format('  t=%5.2f', t)
       for i = 0, W.n - 1 do
         local car, c = W.cars[i], appCars()[i]
-        if car.name:find('Marco') or car.name:find('Andreas') or car.name:find('Player') then
+        if car.name:find('Andreas') or car.name:find('Lena') or car.name:find('Player') then
           line = line .. string.format(' | %s s=%.0f v=%.1f lat=%+.1f thr=%.2f %s', car.name:sub(1, 4), car.s, car.v, car.lat,
             car.ctrlThrottle, c and c.plan or '')
         end
@@ -414,6 +438,41 @@ scenario('backmarker lets the leader by (blue flag)', function()
   check(not defendedLeader, 'backmarker defended against the leader who was lapping it')
   check(passed, 'leader never got past the backmarker')
   check(W.contacts == 0, 'contact while lapping: ' .. table.concat(W.contactLog, '; '))
+end)
+
+scenario('following into a corner: no brake-check when the car ahead is a bit off line', function()
+  newWorld({
+    { name = 'Player', s = -600, v = 20, vmax = 22, player = true },
+    { name = 'Car Ahead', s = 800, lat = -1.3, v = 40, vmax = 41, level = 1 },
+    { name = 'Follower', s = 780, lat = 0, v = 41, vmax = 60, level = 1 },
+  })
+  local minThr, before = 1, nil
+  run(3.6, 0.05, function(t)
+    W.cars[1].ctrlOffset = -1.3   -- the car ahead stays a little left of the line
+    if t < 1.6 then return end    -- skip the reaction to the start lights
+    if before == nil then before = W.calls.setAIStopCounter or 0 end
+    minThr = math.min(minThr, W.cars[2].ctrlThrottle)
+  end)
+  local brakes = (W.calls.setAIStopCounter or 0) - before
+  print(string.format('      follower: lowest throttle %.2f, forced brakes %d, plan "%s"', minThr, brakes, appCars()[2].plan))
+  check(brakes == 0, 'follower was forced to brake ' .. brakes .. ' times for nothing')
+  check(minThr >= 0.7, string.format('follower lifted to %.2f for nothing', minThr))
+end)
+
+scenario('side by side: cars hold their lanes, no drift to the edges', function()
+  newWorld({
+    { name = 'Player', s = -600, v = 20, vmax = 22, player = true },
+    { name = 'Left Car', s = 1100, lat = -1.5, v = 47, vmax = 48, level = 1 },
+    { name = 'Right Car', s = 1100, lat = 1.5, v = 47, vmax = 48, level = 1 },
+  })
+  local maxLat = 0
+  run(5, 0.05, function()
+    local a, b = W.cars[1], W.cars[2]
+    if math.abs(signedWrap(a.s - b.s)) < 6 then maxLat = math.max(maxLat, math.abs(a.lat), math.abs(b.lat)) end
+  end)
+  print(string.format('      furthest from the line while alongside: %.2f m', maxLat))
+  check(W.contacts == 0, 'contact side by side')
+  check(maxLat < 2.6, string.format('cars drifted %.1f m off the line while alongside', maxLat))
 end)
 
 scenario('player gets extra room when passed', function()

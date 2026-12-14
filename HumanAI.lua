@@ -28,7 +28,7 @@ local cfg = ac.storage({
   avoidance = true,       -- anti rear-end + stopped car avoidance
   sideBySide = true,      -- keep room when side by side
   paceOn = true,          -- override AI strength
-  skill = 1.0,            -- AI strength (0.80 .. 1.00), each driver's own pace sits just under it
+  skill = 1.03,           -- AI strength (0.80 .. 1.15), each driver's own pace sits around it
   aggression = 0.7,       -- global aggression scale, 0.7 = as the personalities are
   caution = 1.0,          -- global following distance scale (1 = AC default)
   overtake = true,        -- pull out and pass instead of lifting behind a slower car
@@ -44,6 +44,11 @@ if cfg.version < 2 then
   if cfg.aggression == 0.45 then cfg.aggression = 0.7 end
   if cfg.caution == 1.3 then cfg.caution = 1.0 end
   cfg.version = 2
+end
+if cfg.version < 3 then
+  -- 1.3.0: the field was too slow; the old default strength becomes the new one
+  if cfg.skill == 1.0 then cfg.skill = 1.03 end
+  cfg.version = 3
 end
 
 local sim = ac.getSim()
@@ -369,7 +374,7 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
     c.form = clamp(c.form * 0.6 + (c.rnd() - 0.5) * swing, -0.015, 0.015)
   end
   if cfg.paceOn then
-    physics.setAILevel(i, clamp(cfg.skill * (p.pace + c.form + stintBonus(p, lap)), 0.7, 1.0))
+    physics.setAILevel(i, clamp(cfg.skill * (p.pace + c.form + stintBonus(p, lap)), 0.7, 1.15))
   end
 
   -- braking point (refreshed twice a second): frustration and attacking make drivers brake later,
@@ -384,10 +389,10 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
 
   local aggr = clamp(p.aggr * (cfg.aggression / 0.7) + c.frustration * p.temper * 0.25, 0, 0.95)
   if c.mood == 'attacking' then aggr = clamp(aggr + p.overtaking * 0.1, 0, 0.95) end
-  local caution = cfg.caution * (1.25 - p.aggr * 0.5) * (1.15 - p.risk * 0.3) * (1 + wet * 0.5 * (1 - p.risk))
+  local caution = cfg.caution * (1.1 - p.aggr * 0.4) * (1.1 - p.risk * 0.25) * (1 + wet * 0.5 * (1 - p.risk))
   if startPhase and cfg.startSafety then
     aggr = aggr * 0.8
-    caution = math.max(caution, 1.2)
+    caution = math.max(caution, 1.1)
   end
 
   -- next corner: which side is the inside and how far away
@@ -409,6 +414,11 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
 
   local function want(target, prio, reason)
     if prio > pushPriority then pushTarget, pushPriority, pushReason = target, prio, reason end
+  end
+  local sideLo, sideHi = -1e9, 1e9   -- lateral limits from cars alongside
+  local liftWhy = nil
+  local function lift(v, why)
+    if v < throttleTarget then throttleTarget, liftWhy = v, why end
   end
 
   for j = 0, carsCount - 1 do
@@ -455,17 +465,18 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
             local dir = rightRoom > leftRoom and 1 or -1
             want(o.lat + dir * (halfW + oW * 0.5 + 1.0 + extra), 4, 'avoiding stopped car')
             local safeV = math.sqrt(2 * (7 - wet * 2.5) * math.max(gap - 8, 0)) + 6
-            if f.speed > safeV then throttleTarget = math.min(throttleTarget, 0) ; hazardBrake = gap < 60 end
-          elseif gap < 80 then
-            throttleTarget = math.min(throttleTarget, 0.7)
+            if f.speed > safeV then lift(0, 'stopped car ahead') ; hazardBrake = gap < 60 end
+          elseif gap < 80 and math.abs(latDiff) < 6 then
+            lift(0.8, 'stopped car beside the line')  -- a little care passing a wreck, like a yellow flag
           end
         elseif (sameLane or (closing > 3 and math.abs(latDiff) < halfW + oW * 0.5 + 0.8 + extra)) and gap < 90 then
           if gap < followGap then follow, followGap, followClosing = j, gap, closing end
-          -- too close going into a braking zone: back off a little, like a person would
-          local minHead = (isPlayer and 0.45 or (0.2 + (1 - p.risk) * 0.2)) * (1 + wet * 0.5)
+          -- right behind the player and still closing going into a braking zone: back off, never
+          -- risk a tap on the gearbox. Between AI cars, AC's own following is left alone so they
+          -- can slipstream and outbrake each other.
           local brakingZone = cornerDist < f.speed * f.speed / 14 + 40
-          if brakingZone and gap < minHead * f.speed then
-            throttleTarget = math.min(throttleTarget, 0.5)
+          if isPlayer and brakingZone and gap < 0.45 * (1 + wet * 0.5) * f.speed and closing > 1 then
+            lift(0.5, 'too close to you into the braking zone')
             caution = math.max(caution, 1.8)
           end
           if closing > 0.3 then
@@ -475,15 +486,15 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
             local decel = 7 - wet * 2.5
             local needed = closing * closing / (2 * decel) + (isPlayer and 6 or 3)
             if gap < needed * 1.15 then
-              throttleTarget = 0
+              lift(0, 'emergency braking')
               hazardBrake = true
             end
             if isPlayer then
               local headway = gap / math.max(f.speed, 1)
               if ttc < 1.8 then
-                throttleTarget = math.min(throttleTarget, 0.2)
+                lift(0.2, 'closing fast on you')
               elseif ttc < 3 or headway < 0.4 then
-                throttleTarget = math.min(throttleTarget, 0.6)
+                lift(0.6, 'closing on you')
               end
               if gap < 30 then caution = math.max(caution, 2.0) end
             end
@@ -492,29 +503,50 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
       end
 
       -- side by side: overlapping longitudinally and close laterally; respectful drivers leave more room
+      -- Every car alongside sets a limit on how far we may move towards it; we keep within those
+      -- limits and otherwise hold our line (no drifting off to the edges, no swerving towards a
+      -- car on the other side).
       local room = 0.5 + 0.4 * p.respect + extra
-      if cfg.sideBySide and ad < (c.length + oLen) * 0.5 + 1.5 and math.abs(latDiff) < halfW + oW * 0.5 + 0.8 + room then
-        local dir = -sign(latDiff)
-        if math.abs(latDiff) < 0.3 then dir = (i < j) and -1 or 1 end
-        want(f.lat + dir * room, 3, 'side by side, giving room')
+      local overlap = ad < (c.length + oLen) * 0.5 + 1.5
+      local need = halfW + oW * 0.5 + room
+      if cfg.sideBySide and overlap and math.abs(latDiff) < need + 0.8 then
+        local onRight = latDiff > 0
+        if math.abs(latDiff) < 0.3 then onRight = i < j end
+        if onRight then sideHi = math.min(sideHi, o.lat - need)
+        else sideLo = math.max(sideLo, o.lat + need) end
       end
 
-      -- will we still fit at the next corner? Alongside, or catching a car up to 30 m ahead, on the
-      -- side where the track runs out at the corner: don't dive into the closing gap. Back out and
-      -- tuck in behind unless clearly ahead (and always when the other car is the player).
-      if cfg.sideBySide and cornerDist < 120 and math.abs(latDiff) > 1.0
-        and d > -(c.length * 0.6) and d < 30 and (ad < c.length + 1.5 or f.speed > o.speed + 0.5) then
+      -- will we still fit at the next corner? Only matters when we are actually alongside: then,
+      -- on the side where the track runs out at the corner, back out and tuck in behind unless
+      -- clearly ahead (and always when the other car is the player). A car merely behind is
+      -- handled by the pass logic, which never picks a lane that runs out at the corner.
+      if cfg.sideBySide and cornerDist < 120 and math.abs(latDiff) > 1.0 and d > -(c.length * 0.6) and d < 30 then
         local mySide = (f.lat < o.lat) and -1 or 1
         local edge = mySide < 0 and -cornerL or cornerR
         local needRoom = halfW * 2 + oW * 0.5 + 0.7 + extra
         if math.abs(edge - o.lat) < needRoom then
-          squeezed = true
-          throttleTarget = math.min(throttleTarget, 0.35)
-          caution = math.max(caution, 2.0)
-          -- still as fast or faster than them: lifting isn't enough, brake to drop back
-          if f.speed > o.speed - 0.5 and ad < 15 then hazardBrake = true end
+          if overlap and (d > -(c.length * 0.3) or isPlayer) then
+            squeezed = true
+            lift(0.35, 'backing out, no room at the corner')
+            caution = math.max(caution, 1.8)
+            -- level or behind and not slower: lifting isn't enough, brake to drop back
+            if f.speed > o.speed - 0.5 then hazardBrake = true end
+          end
         end
       end
+    end
+  end
+
+  -- side by side: stay where we are if that leaves everyone their room, otherwise move the least
+  -- needed. Boxed in between two cars: take the middle and drop back out of the sandwich.
+  if sideLo > -1e8 or sideHi < 1e8 then
+    if sideLo <= sideHi then
+      want(clamp(f.lat, sideLo, sideHi), 3, 'side by side, giving room')
+    elseif sideLo - sideHi < 0.8 then
+      want((sideLo + sideHi) * 0.5, 3, 'three wide, keeping to the middle')  -- tight, still a safe gap each side
+    else
+      want((sideLo + sideHi) * 0.5, 3, 'boxed in, dropping back')
+      lift(0.6, 'boxed in, dropping back')
     end
   end
 
@@ -536,7 +568,7 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
         yielding = true
         -- once it's close, lift a little so it gets through on the straight (polite drivers lift more)
         if lapperDist < 25 and cornerDist > 60 then
-          throttleTarget = math.min(throttleTarget, clamp(1.05 - p.respect * 0.2, 0.75, 0.95))
+          lift(clamp(1.05 - p.respect * 0.2, 0.75, 0.95), 'letting faster car by')
         end
       end
     end
@@ -612,17 +644,12 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
       end
     end
     c.passTarget, c.passSide = follow, side
-    if followClosing > 0.3 then
+    -- about to run into them before we're out of their lane: a short lift (the emergency rule
+    -- above handles real danger; AC's own AI handles ordinary following)
+    if followClosing > 0.3 and not isPlayer then
       local ttc = followGap / followClosing
-      if side ~= 0 then
-        if not isPlayer and ttc < 1.0 then throttleTarget = math.min(throttleTarget, 0.5) end
-      elseif not isPlayer then
-        if ttc < 1.2 then
-          throttleTarget = math.min(throttleTarget, 0.3)
-        elseif ttc < 2.0 then
-          throttleTarget = math.min(throttleTarget, 0.75)
-        end
-      end
+      local stillBehind = math.abs(f.lat - o.lat) < halfW + oW * 0.5 + 0.2
+      if ttc < 1.0 and followGap < 15 and stillBehind then lift(0.6, 'closing in, no room yet') end
     end
   else
     c.passTarget, c.passSide = -1, 0
@@ -656,7 +683,7 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
   end
 
   -- start: each driver reacts to the lights differently; hold the grid lane briefly
-  if startPhase and raceTime < p.reaction then throttleTarget = 0 ; plan = 'reacting to the lights' end
+  if startPhase and raceTime < p.reaction then lift(0, 'reacting to the lights') end
   if startPhase and cfg.startSafety and c.gridLat and not pushTarget then
     local hold = 1 - clamp((c.travelled - 120) / 120, 0, 1)
     if hold > 0 then
@@ -675,9 +702,10 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
     if c.mistakeTime <= 0 or not safeForMistake then
       c.mistakeKind = nil
     elseif c.mistakeKind == 'hesitated' then
-      throttleTarget = math.min(throttleTarget, 0.55)
+      lift(0.6, 'mistake: hesitated')
     elseif c.mistakeKind == 'ran wide' then
-      want(c.mistakeDir > 0 and edgeR or edgeL, 1, 'mistake: ran wide')
+      -- a moment off line (about a metre and a half), not a trip to the edge of the track
+      want(clamp(c.mistakeLat or f.lat, edgeL, edgeR), 1, 'mistake: ran wide')
     end
   elseif cfg.mistakes and not startPhase and raceTime > 45 then
     c.mistakeCooldown = c.mistakeCooldown - dt
@@ -700,7 +728,7 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
             physics.setAIBrakeMistake(i, 0.15 + 0.35 * severity * c.rnd())
             c.lastMistake = 'locked up'
           elseif roll < wLock + wSpin then
-            physics.setAITractionMistake(i, 0.2 + 0.4 * severity * c.rnd(), clamp(0.5 + severity * 0.3, 0.5, 1))
+            physics.setAITractionMistake(i, 0.15 + 0.25 * severity * c.rnd(), clamp(0.4 + severity * 0.25, 0.4, 0.8))
             c.lastMistake = 'wheelspin'
           elseif roll < wLock + wSpin + wHes then
             c.mistakeKind, c.mistakeTime = 'hesitated', 0.5 + severity * 0.6
@@ -708,6 +736,7 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
           else
             c.mistakeKind, c.mistakeTime = 'ran wide', 0.8 + severity * 0.8
             c.mistakeDir = (f.sideR - f.lat > f.sideL + f.lat) and 1 or -1
+            c.mistakeLat = f.lat + c.mistakeDir * (1 + severity * 0.5)
             c.lastMistake = 'ran wide'
           end
           c.mistakes = c.mistakes + 1
@@ -736,13 +765,13 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
     if c.offsetHold <= 0 then
       local back = (cornerDist < 50) and 2.5 or 1.0
       local nextOffset = c.offset - clamp(c.offset, -back * dt, back * dt)
-      if laneFree(i, -1, nextOffset, halfW, 15, trackLen, 0.3) then
+      if laneFree(i, -1, nextOffset, halfW, -12, trackLen, 0.3) then  -- cars from 12 m behind to 8 m ahead
         c.offset = nextOffset  -- ease back to the racing line
         plan = plan or 'back to racing line'
       elseif cornerDist < 120 and (c.offset < -cornerL + halfW + 0.3 or c.offset > cornerR - halfW - 0.3) then
         -- our lane runs out at the corner and the line is taken: drop back behind and rejoin there
         squeezed = true
-        throttleTarget = math.min(throttleTarget, 0.35)
+        lift(0.5, 'backing out, no room at the corner')
         if f.speed > 15 then hazardBrake = true end
       else
         plan = plan or 'waiting for room to rejoin the line'
@@ -761,18 +790,19 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
   end
 
   -- backing out lasts a moment, not just the frames the squeeze is detected
-  if squeezed then c.squeezeT = 1.0 elseif (c.squeezeT or 0) > 0 then
+  if squeezed then c.squeezeT = 0.8 elseif (c.squeezeT or 0) > 0 then
     c.squeezeT = c.squeezeT - dt
-    throttleTarget = math.min(throttleTarget, 0.5)
+    lift(0.5, 'backing out, no room at the corner')
     squeezed = true
   end
 
   -- throttle: drop instantly, recover smoothly
   if throttleTarget < c.throttle then c.throttle = throttleTarget
-  else c.throttle = math.min(throttleTarget, c.throttle + 1.5 * dt) end
+  else c.throttle = math.min(throttleTarget, c.throttle + 3 * dt) end
   physics.setAIThrottleLimit(i, c.throttle)
   if squeezed then plan = 'backing out, no room at the corner'
-  elseif not plan and c.throttle < 0.95 then plan = hazardBrake and 'emergency braking' or 'lifting, no room to pass' end
+  elseif not plan and c.throttle < 0.95 then plan = hazardBrake and 'emergency braking' or (liftWhy or 'lifting') end
+  c.liftWhy = (c.throttle < 0.9) and (liftWhy or 'recovering') or nil
 
   if hazardBrake and c.brakeCooldown <= 0 then
     physics.setAIStopCounter(i, 0.25)
@@ -976,7 +1006,7 @@ local function settingsTab()
   slider('##caution', 'caution', 0.8, 3, 'Following distance: %.2f')
   ui.separator()
   check('Override AI strength', 'paceOn')
-  slider('##skill', 'skill', 0.8, 1.0, 'AI strength: %.2f')
+  slider('##skill', 'skill', 0.8, 1.15, 'AI strength: %.2f')
   slider('##aggr', 'aggression', 0, 1, 'Aggression: %.2f')
   ui.separator()
   check('Personality mistakes (only when nobody is close)', 'mistakes')

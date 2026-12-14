@@ -9,10 +9,10 @@ It doesn't replace AC's AI driver, because the game doesn't allow that. Instead 
 **Cleaner racing**
 - **Race start:** cars hold their grid lane for the first ~120 m, then race. Slow starters get passed instead of the whole field queuing behind them.
 - **Overtaking:** when a car catches a slower one, it pulls out to a free side and passes. It only lifts when both sides are blocked.
-- **Fewer crashes:** cars lift or brake early when closing too fast, and slow down and steer around spun or stopped cars.
-- **Side by side:** both cars hold a little room instead of squeezing into each other.
+- **Fewer crashes:** cars brake when they are about to hit the car ahead, and slow down and steer around spun or stopped cars. Ordinary following is left to AC's own AI, so cars can sit in the slipstream and outbrake each other.
+- **Side by side:** each car keeps its lane with room to the cars next to it, instead of squeezing in or drifting off to the edge. Boxed in three wide, the middle car drops back.
 - **Protects the player:** every AI car gives your car extra room (adjustable) and brakes earlier behind you.
-- **Corners:** a car won't dive into a gap that closes at the next corner. If it's alongside on the side where the track runs out, it backs out and tucks in behind. Cars keep a sensible gap into braking zones and only rejoin the racing line when that lane is free.
+- **Corners:** a car won't dive into a gap that closes at the next corner. If it's alongside on the side where the track runs out, it backs out and tucks in behind. A car that is just following stays on its line and keeps its speed. Cars only rejoin the racing line when nobody is alongside.
 - **Blue flags:** lapped cars move over and let the leaders through. A Gentleman moves over at once, a Hothead makes them wait a few seconds. Leaders lap backmarkers without a fight, and nobody defends against a car that's lapping them.
 - **Pit stops:** a car slowing for the pit entry isn't mistaken for a crashed car.
 - **Rain:** in the wet, drivers brake earlier, keep more distance and wait longer to pass. Safe drivers adapt most, and nervous drivers make more mistakes.
@@ -43,7 +43,7 @@ Within a type, every trait is varied at random, so no two drivers are the same:
 
 | Trait | Effect on track |
 |---|---|
-| Pace | the driver's share of AI strength |
+| Pace | the driver's own speed around the AI strength setting (default 1.03, adjustable up to 1.15) |
 | Aggression | AC's own aggression value |
 | Patience | how big a speed advantage they need before trying a pass, and how soon they get frustrated |
 | Nerves | how much someone close behind causes mistakes |
@@ -77,7 +77,7 @@ Needs Custom Shaders Patch (built and tested on 0.3.2-preview2). Works in offlin
 
 ## Tests
 
-`tests/` holds an offline harness: it runs the app on [fengari](https://github.com/fengari-lua/fengari) (Lua in JavaScript) against mocked CSP functions and a simple simulated race. It checks a 16-car race with the UI, the start, a stalled car, blue flags, passing the player, autopilot, a car entering the pits, rain, driver names, personality variety and handing cars back to the stock AI.
+`tests/` holds an offline harness: it runs the app on [fengari](https://github.com/fengari-lua/fengari) (Lua in JavaScript) against mocked CSP functions and a simple simulated race. It checks a 16-car race with the UI (including how often the app lifts or brakes cars on its own), the start, following a car into a corner, two cars side by side, a stalled car, blue flags, passing the player, autopilot, a car entering the pits, rain, driver names, personality variety and handing cars back to the stock AI.
 
 ```
 cd tests
