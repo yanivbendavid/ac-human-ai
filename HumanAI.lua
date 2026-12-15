@@ -21,6 +21,7 @@
 --   * optional mandatory pit stops: each car makes at least the set number, timed its own way;
 --     any car may also stop for fuel or heavy damage
 --   * rain: earlier braking, more distance, more patience, nervous drivers make more mistakes
+--   * practice and qualifying: only each driver's pace; the driving is left to AC's AI
 --   * Debug tab and optional 3D labels show what the app is doing with every car
 
 local cfg = ac.storage({
@@ -304,6 +305,21 @@ local function snapshot()
       f.dist = car.lapCount + lp
     end
   end
+  -- a slow car with another car just ahead of it in its lane is in a queue (pit exit, a train behind
+  -- a slow car, a pile-up ahead), not a wreck: the cars behind follow it, they don't emergency-stop for it
+  for i = 0, carsCount - 1 do
+    local f = frame[i]
+    f.queued = false
+    if f.valid and not f.pit then
+      for j = 0, carsCount - 1 do
+        local o = frame[j]
+        if j ~= i and o.valid and not o.pit then
+          local d = wrap(o.prog - f.prog) * trackLen
+          if d > 0 and d < 25 and math.abs(o.lat - f.lat) < 2.5 and o.speed < f.speed + 3 then f.queued = true break end
+        end
+      end
+    end
+  end
   return trackLen
 end
 
@@ -396,6 +412,28 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
     physics.setAIBrakeHint(i, base[i].brake * (p.braking + c.frustration * p.temper * 0.01 + attackLunge - rainCare))
   end
 
+  if not isRace then
+    -- practice and qualifying: nobody is racing, so no racecraft. Each driver keeps their own pace and
+    -- braking point; the driving is AC's own AI, with a little more room and calmer aggression so a
+    -- queue leaving the pits doesn't push into itself. No forced braking, no throttle cuts, no line changes.
+    if c.throttle < 1 then c.throttle = 1; physics.setAIThrottleLimit(i, 1) end
+    if c.offsetActive then
+      c.offsetActive, c.offset = false, 0
+      physics.setAISplineOffset(i, 0, false)
+    end
+    local qAggr = math.min(base[i].aggr, 0.5)
+    local qCaution = math.max(1.2, cfg.caution)
+    physics.setAIAggression(i, qAggr)
+    physics.setAICaution(i, qCaution)
+    c.aggrNow, c.cautionNow, c.liftWhy, c.followGap = qAggr, qCaution, nil, nil
+    c.mood = 'calm'
+    c.plan = 'own pace (practice/qualifying)'
+    c.tally = c.tally or {}
+    c.tally[c.plan] = (c.tally[c.plan] or 0) + dt
+    c.driveTotal = (c.driveTotal or 0) + dt
+    return
+  end
+
   local aggr = clamp((0.3 + p.aggr * 0.65) * (cfg.aggression / 0.7) + c.frustration * p.temper * 0.25, 0, 0.95)
   if c.mood == 'attacking' then aggr = clamp(aggr + p.overtaking * 0.1, 0, 0.95) end
   local caution = cfg.caution * (1.1 - p.aggr * 0.4) * (1.1 - p.risk * 0.25) * (1 + wet * 0.5 * (1 - p.risk))
@@ -464,7 +502,7 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
 
         -- stopped or very slow car ahead (spin, crash, stall). A car slowing down for the pit
         -- entry is not a hazard: it's handled like any slower car below.
-        local stopped = f.speed > 8 and not (o.pitBound and o.speed > 3)
+        local stopped = f.speed > 8 and not (o.pitBound and o.speed > 3) and not o.queued
           and ((raceTime > 10 and o.speed < 8) or o.speed < 3)
         if stopped then
           if math.abs(latDiff) < halfW + oW * 0.5 + 1.5 + extra then
@@ -950,9 +988,9 @@ end
 -- race recorder -----------------------------------------------------------------
 -- Once a second, one line per AI car to Documents/Assetto Corsa/logs/HumanAI-race.csv, plus a
 -- per-driver summary in HumanAI-race-summary.txt. Saved every 15 s, so a race that was quit
--- early is still there. Only race sessions are recorded; each race replaces the last one.
-local VERSION = '1.5.0'
-local rec = { lines = {}, t = 0, saveT = 0 }
+-- early is still there. Qualifying and practice go to HumanAI-qualify.csv and HumanAI-practice.csv; each session replaces the last one of its kind.
+local VERSION = '1.5.1'
+local rec = { lines = {}, t = 0, saveT = 0, kind = 'race' }
 local recHeader = 'time_s,car,driver,type,lap,position,kmh,throttle_limit,line_m,plan,lift_reason,mood,gap_ahead_m,held_up_s,contact'
 
 local function recFolder()
@@ -971,11 +1009,11 @@ end
 local function recSave()
   local dir = recFolder()
   if not dir or #rec.lines == 0 then return end
-  pcall(io.saveAsync, dir .. 'HumanAI-race.csv', recHeader .. '\n' .. table.concat(rec.lines, '\n') .. '\n')
+  pcall(io.saveAsync, dir .. 'HumanAI-' .. rec.kind .. '.csv', recHeader .. '\n' .. table.concat(rec.lines, '\n') .. '\n')
   local list = {}
   for i, c in pairs(cars) do if c.driveTotal and c.driveTotal > 0 then list[#list + 1] = { i = i, c = c } end end
   table.sort(list, function(a, b) return (a.c.lastPos or 99) < (b.c.lastPos or 99) end)
-  local out = { string.format('Human AI %s race recorder: %d cars, %.0f s of racing, %d car contacts, %d hard brakes, %d mistakes',
+  local out = { string.format('Human AI %s ' .. rec.kind .. ' recorder: %d cars, %.0f s of racing, %d car contacts, %d hard brakes, %d mistakes',
     VERSION, #list, raceTime, stats.contacts, stats.brakes, stats.mistakes), '' }
   for _, e in ipairs(list) do
     local c = e.c
@@ -993,7 +1031,7 @@ local function recSave()
     end
     out[#out + 1] = '      ' .. table.concat(top, ', ')
   end
-  pcall(io.saveAsync, dir .. 'HumanAI-race-summary.txt', table.concat(out, '\n') .. '\n')
+  pcall(io.saveAsync, dir .. 'HumanAI-' .. rec.kind .. '-summary.txt', table.concat(out, '\n') .. '\n')
 end
 
 local function recTick(dt)
@@ -1085,7 +1123,8 @@ function script.update(dt)
       if isRace then pitTick(i, dt) end
     end
   end
-  if isRace then recTick(dt) end
+  rec.kind = isRace and 'race' or (sim.raceSessionType == ac.SessionType.Qualify and 'qualify' or 'practice')
+  recTick(dt)
   applied = true
   status = startPhase and string.format('Start phase (%.0fs left)', cfg.startSeconds - raceTime) or 'Racing'
   if wetness > 0.05 then status = status .. string.format(' (wet %d%%)', math.floor(wetness * 100 + 0.5)) end
@@ -1225,7 +1264,7 @@ local function settingsTab()
   check('Personality mistakes (only when nobody is close)', 'mistakes')
   slider('##mist', 'mistakeScale', 0, 3, 'Mistake frequency: x%.1f')
   ui.separator()
-  check('Record races (Documents/Assetto Corsa/logs/HumanAI-race.csv)', 'recorder')
+  check('Record sessions (Documents/Assetto Corsa/logs/HumanAI-race.csv etc.)', 'recorder')
   ui.separator()
   ui.textWrapped('Changes apply live. Untick Enabled to give the cars back to the stock AI.')
 end
@@ -1258,6 +1297,7 @@ end
 if __HUMANAI_TEST then
   __HUMANAI_TEST.recSave = recSave
   __HUMANAI_TEST.cars = function() return cars end
+  __HUMANAI_TEST.frame = function() return frame end
   __HUMANAI_TEST.cleanName = cleanName
   __HUMANAI_TEST.archetypes = archetypes
 end

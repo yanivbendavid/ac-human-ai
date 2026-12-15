@@ -160,7 +160,7 @@ local function newCar(i, spec)
     index = i, name = spec.name or ('Driver ' .. i),
     s = spec.s or 0, lat = spec.lat or 0, v = spec.v or 0,
     vmax = spec.vmax or 60, level = spec.level or 0.9,
-    player = spec.player or false, stop = spec.stop or false, pitSpeed = spec.pitSpeed,
+    player = spec.player or false, stop = spec.stop or false, pitSpeed = spec.pitSpeed, releaseAt = spec.releaseAt, exitS = spec.exitS,
     ctrlThrottle = 1, stopCounter = 0, ctrlCaution = 1,
     -- fields the app reads
     isActive = true, isRetired = false, isInPitlane = spec.pit or false, isInPit = spec.pit or false,
@@ -189,6 +189,12 @@ local function stepCars(dt)
     if car.isAIGoingToPits and not car.pitSpeed and not car.isInPitlane and (car.s % TRACK_L) > TRACK_L - 60 then
       car.isInPitlane, car.isInPit, car.pitTimer = true, true, 12
       W.pitVisits[#W.pitVisits + 1] = { car = i, lap = car.lapCount + 1, t = W.sim.time }
+    end
+    if car.releaseAt and W.sim.time >= car.releaseAt then
+      car.releaseAt = nil
+      car.isInPitlane, car.isInPit = false, false
+      car.v, car.lat = W_exitV or 22, 4
+      car.s = math.floor(car.s / TRACK_L) * TRACK_L + (car.exitS or 120)
     end
     if car.pitTimer then
       car.pitTimer = car.pitTimer - dt
@@ -699,6 +705,82 @@ scenario('pit stops: a badly damaged car comes in for repairs, even with none re
   local v = visitsBy(2)
   check(#v == 1, 'damaged car made ' .. #v .. ' stops, expected 1')
   for i = 1, n do if i ~= 2 then check(#visitsBy(i) == 0, W.cars[i].name .. ' pitted without a reason') end end
+end)
+
+-- qualifying: the whole field leaves the pits a second or two apart
+local function qualiExit(cfg, session, exitV, tight)
+  local specs = { { name = 'Player', s = 0, v = 0, player = true, pit = true } }
+  local names = { 'Jean Ogier', 'Russell Gill', 'Eleonora Gecchele', 'Maximilian Koch', 'Dani Marti', 'Tom Hayes',
+    'Lena Brandt', 'Marco Vitale', 'Sofia Lind', 'Akira Sato' }
+  for k = 1, #names do
+    specs[#specs + 1] = { name = names[k], s = 100, lat = 4, v = 0, vmax = 56 + k % 4, level = 0.88 + (k % 3) * 0.02,
+      pit = true, releaseAt = tight and 12 or (1 + k * 1.2), exitS = tight and (200 - k * 9) or 120 }
+  end
+  W_exitV = exitV or 22
+  newWorld(specs, { session = session or 2, cfg = cfg })
+  local cut, stops, minThrottle = 0, 0, 1
+  run(150, 0.05, function()
+    for i = 1, #names do
+      local car = W.cars[i]
+      if not car.isInPitlane then
+        if (car.ctrlThrottle or 1) < 0.95 then cut = cut + 1 end
+        if car.stopCounter > 0 then stops = stops + 1; local x = appCars()[i]; local w = x and (x.liftWhy or x.plan) or '?'; W.why = W.why or {}; W.why[w] = (W.why[w] or 0) + 1 end
+        minThrottle = math.min(minThrottle, car.ctrlThrottle or 1)
+      end
+    end
+  end)
+  return { contacts = W.contacts, cut = cut * 0.05, stops = stops * 0.05, minThrottle = minThrottle, dist = raceMetrics(),
+    stopCalls = W.calls.setAIStopCounter or 0, log = W.contactLog, why = W.why or {},
+    qualiLog = W.saved['DOCS/logs/HumanAI-qualify.csv'], qualiSummary = W.saved['DOCS/logs/HumanAI-qualify-summary.txt'] }
+end
+
+scenario('qualifying: cars leaving the pits are not braked or pushed into each other', function()
+  local app = qualiExit({}, 2, 8, true)
+  local stock = qualiExit({ enabled = false }, 2, 8, true)
+  print(string.format('      app: %d contacts, throttle cut %.1f s, forced braking %.1f s, lowest throttle %.2f, distance %.0f m',
+    app.contacts, app.cut, app.stops, app.minThrottle, app.dist))
+  print(string.format('      stock: %d contacts, distance %.0f m', stock.contacts, stock.dist))
+  if ONLY ~= '' then for _, l in ipairs(app.log) do print('      ' .. l) end end
+  check(app.stopCalls == 0, 'the app forced braking ' .. app.stopCalls .. ' times in qualifying')
+  check(app.minThrottle >= 0.95, string.format('the app cut the throttle to %.2f in qualifying', app.minThrottle))
+  check(app.contacts <= stock.contacts, 'more contacts than stock AI: ' .. app.contacts .. ' vs ' .. stock.contacts)
+  check(app.qualiLog and app.qualiSummary and app.qualiSummary:find('qualify recorder'), 'qualifying was not recorded to HumanAI-qualify.csv')
+end)
+
+scenario('race: a slow queue out of the pits is followed, not emergency-stopped for', function()
+  local app = qualiExit({ startSafety = false }, 3, 6, true)
+  local stock = qualiExit({ enabled = false }, 3, 6, true)
+  print(string.format('      app: %d contacts, forced braking %.1f s, distance %.0f m; stock: %d contacts, distance %.0f m',
+    app.contacts, app.stops, app.dist, stock.contacts, stock.dist))
+  if ONLY ~= '' then for _, l in ipairs(app.log) do print('      ' .. l) end end
+  check(app.contacts <= stock.contacts, 'more contacts than stock AI: ' .. app.contacts .. ' vs ' .. stock.contacts)
+  if ONLY ~= '' then for k, v in pairs(app.why) do print('      why: ' .. k .. ' ' .. v) end end
+  local wreck = (app.why['stopped car ahead'] or 0) * 0.05
+  check(wreck < 0.5, string.format('braked for %.1f s for a slow car in the queue as if it had crashed', wreck))
+  check(app.dist > stock.dist * 0.98, 'queue slower than stock AI')
+end)
+
+scenario('race: a car held up by a slow car is a queue, not a crash', function()
+  newWorld({
+    { name = 'Player', s = 0, v = 0, player = true, pit = true },
+    { name = 'Slow Leader', s = 700, v = 6, vmax = 6, level = 1 },
+    { name = 'Train Car', s = 685, v = 6, vmax = 6, level = 1 },
+    { name = 'Arriving Car', s = 150, v = 20, vmax = 58, level = 0.9 },
+  }, { startAt = 0 })
+  W.cars[1].lat, W.cars[2].lat, W.cars[3].lat = 0, 0, 0
+  local wreckT, queuedSeen, leaderQueued = 0, 0, 0
+  run(25, 0.05, function(t)
+    local c = appCars()[3]
+    if ONLY ~= '' and c and math.floor(t*2) ~= math.floor((t-0.05)*2) then print(string.format('      t=%.1f s=%.0f v=%.1f lat=%.1f %s / %s | train s=%.0f lead s=%.0f', t, W.cars[3].s, W.cars[3].v, W.cars[3].lat, c.plan, tostring(c.liftWhy), W.cars[2].s, W.cars[1].s)) end
+    local fr = W.hook.frame()
+    if fr[2].queued then queuedSeen = queuedSeen + 1 end
+    if fr[1].queued then leaderQueued = leaderQueued + 1 end
+    if t > 10.5 and c and (c.plan == 'avoiding stopped car' or c.liftWhy == 'stopped car ahead') then wreckT = wreckT + 0.05 end
+  end)
+  print(string.format('      arriving car avoided the slow leader for %.1f s', wreckT))
+  check(queuedSeen > 400, 'the car right behind the slow leader was not seen as queued')
+  check(leaderQueued == 0, 'the slow leader, with nobody ahead, was seen as queued')
+  check(W.contacts == 0, 'contact: ' .. table.concat(W.contactLog, '; '))
 end)
 
 scenario('rain: earlier braking and more distance', function()
