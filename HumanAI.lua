@@ -18,6 +18,8 @@
 --   * keeps a sensible gap into braking zones, rejoins the racing line only when that lane is free
 --   * blue flags: lapped cars move over (each in their own time), leaders lap them without a fight
 --   * cars heading for the pits are not mistaken for crashed cars
+--   * optional mandatory pit stops: each car makes at least the set number, timed its own way;
+--     any car may also stop for fuel or heavy damage
 --   * rain: earlier braking, more distance, more patience, nervous drivers make more mistakes
 --   * Debug tab and optional 3D labels show what the app is doing with every car
 
@@ -37,6 +39,7 @@ local cfg = ac.storage({
   mistakeScale = 1.0,     -- global mistake frequency multiplier
   debugLabels = false,    -- show each AI car's current plan above it in 3D
   recorder = true,        -- write what the app does with every car to Documents/Assetto Corsa/logs
+  pitStops = 0,           -- minimum pit stops each AI car makes in a race (0 = AC decides)
   seed = 1,               -- change to reshuffle personalities
   version = 1,
 }, 'humanai_')
@@ -844,6 +847,7 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
   elseif c.pressure > 0.5 then c.mood = 'under pressure'
   elseif follow >= 0 and followGap < 40 then c.mood = 'following'
   else c.mood = 'calm' end
+  if c.pitWhy and not plan then plan = 'heading for the pits (' .. c.pitWhy .. ')' end
   c.plan = plan or 'AC driving on its own'
   c.followGap = follow >= 0 and followGap or nil
   -- totals for the race recorder
@@ -853,11 +857,101 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
   if c.throttle < 0.9 then c.liftTotal = (c.liftTotal or 0) + dt end
 end
 
+-- pit stops ----------------------------------------------------------------------
+-- With "Mandatory pit stops" above 0, every AI car makes at least that many stops in a race, spread
+-- over the race in its own way (patient drivers stop later). Stops AC makes on its own count too.
+-- Any car may also come in for fuel it cannot finish on, or for heavy damage. AC's pit crew does the
+-- service (fuel, tyres, repairs) as it does for its own stops.
+local function raceLength()
+  if not ac.getSession then return nil end
+  local ok, s = pcall(ac.getSession, sim.currentSessionIndex)
+  if not ok or not s then return nil end
+  if s.isTimedRace and (s.durationMinutes or 0) > 0 then return nil, s.durationMinutes * 60 end
+  if (s.laps or 0) > 0 then return s.laps, nil end
+  return nil
+end
+
+local function pitPlan(c)
+  local need = math.floor((cfg.pitStops or 0) + 0.5)
+  local pp = c.pits
+  if pp and pp.need == need then return pp end
+  pp = { need = need, done = pp and pp.done or 0, extra = pp and pp.extra or 0, wasIn = pp and pp.wasIn or false,
+    stopped = false, enterT = 0, askT = 0, lastDist = pp and pp.lastDist, laps = pp and pp.laps or {}, targets = {} }
+  -- each driver's own timing: patient drivers run long, impatient ones stop early
+  local rnd = seededRandom(hashString(c.p.name) + cfg.seed * 131 + 17)
+  local bias = (c.p.patience - 0.5) * 0.5
+  for k = 1, need do
+    pp.targets[k] = clamp((k + bias + (rnd() - 0.5) * 0.5) / (need + 1), 0.08, 0.95)
+  end
+  table.sort(pp.targets)
+  c.pits = pp
+  return pp
+end
+
+local function pitTick(i, dt)
+  local f, c = frame[i], cars[i]
+  if not c then return end
+  local car = f.car
+  local pp = pitPlan(c)
+  -- count stops: a visit to the pit lane that included a stop (a car that started from the pits does not count)
+  if f.pit then
+    if not pp.wasIn then pp.wasIn, pp.stopped, pp.enterT = true, false, raceTime end
+    if car.isInPit or f.speed < 0.5 then pp.stopped = true end
+    c.pitWhy = nil
+    return
+  elseif pp.wasIn then
+    pp.wasIn = false
+    if pp.stopped and pp.enterT > 2 then
+      pp.done = pp.done + 1
+      pp.lastDist = f.dist
+      pp.laps[#pp.laps + 1] = car.lapCount + 1
+    end
+  end
+
+  local laps, duration = raceLength()
+  local progress, lapsLeft
+  if laps then
+    progress, lapsLeft = f.dist / laps, laps - f.dist
+  elseif duration then
+    local lapTime = (car.bestLapTimeMs or 0) > 0 and car.bestLapTimeMs / 1000 or 120
+    progress, lapsLeft = raceTime / duration, (duration - raceTime) / lapTime
+  else
+    c.pitWhy = nil
+    return
+  end
+  local sinceLast = pp.lastDist and (f.dist - pp.lastDist) or 99
+  local why = nil
+  if pp.done < pp.need and sinceLast > 1 and f.dist > 0.5 then
+    -- due by this driver's plan, or no later than it takes to still fit every stop before the flag
+    if progress >= pp.targets[pp.done + 1] or lapsLeft < (pp.need - pp.done) + 1.5 then
+      why = string.format('mandatory stop %d of %d', pp.done + 1, pp.need)
+    end
+  end
+  if not why and lapsLeft > 2 and sinceLast > 2 and pp.extra < 2 then
+    local dmg = 0
+    if car.damage then for z = 0, 3 do dmg = math.max(dmg, tonumber(car.damage[z]) or 0) end end
+    if dmg > 45 then
+      why = 'repairs'
+    elseif (car.fuelPerLap or 0) > 0 and car.fuel and car.fuel < car.fuelPerLap * 1.5 then
+      why = 'fuel'
+    end
+  end
+  if why and why ~= c.pitWhy and (why == 'repairs' or why == 'fuel') then pp.extra = pp.extra + 1 end
+  c.pitWhy = why
+  if why then
+    pp.askT = pp.askT - dt
+    if pp.askT <= 0 and physics.setAIPitStopRequest then
+      physics.setAIPitStopRequest(i, true)
+      pp.askT = 2
+    end
+  end
+end
+
 -- race recorder -----------------------------------------------------------------
 -- Once a second, one line per AI car to Documents/Assetto Corsa/logs/HumanAI-race.csv, plus a
 -- per-driver summary in HumanAI-race-summary.txt. Saved every 15 s, so a race that was quit
 -- early is still there. Only race sessions are recorded; each race replaces the last one.
-local VERSION = '1.4.0'
+local VERSION = '1.5.0'
 local rec = { lines = {}, t = 0, saveT = 0 }
 local recHeader = 'time_s,car,driver,type,lap,position,kmh,throttle_limit,line_m,plan,lift_reason,mood,gap_ahead_m,held_up_s,contact'
 
@@ -893,6 +987,10 @@ local function recSave()
     out[#out + 1] = string.format('P%-2d %-24s %-15s places gained %d, contacts %d, hard brakes %d, throttle cut %.0f%% of the time, mistakes %d',
       c.lastPos or 0, c.p.name, c.p.archetype, c.gained or 0, c.contactsN or 0, c.brakesN or 0,
       (c.liftTotal or 0) / c.driveTotal * 100, c.mistakes or 0)
+    if c.pits and (c.pits.done > 0 or c.pits.need > 0) then
+      top[#top + 1] = string.format('pit stops %d%s%s', c.pits.done, c.pits.need > 0 and (' of ' .. c.pits.need .. ' required') or '',
+        #c.pits.laps > 0 and (' (lap ' .. table.concat(c.pits.laps, ', ') .. ')') or '')
+    end
     out[#out + 1] = '      ' .. table.concat(top, ', ')
   end
   pcall(io.saveAsync, dir .. 'HumanAI-race-summary.txt', table.concat(out, '\n') .. '\n')
@@ -962,6 +1060,7 @@ function script.update(dt)
       if f.valid and f.ai then
         local c = cars[i] or initCar(i)
         c.gridLat = f.lat
+        c.pits, c.pitWhy = nil, nil
         c.travelled = 0
         c.mistakes, c.lastMistake, c.stuck, c.frustration = 0, '', 0, 0
         if cfg.startSafety and isRace then
@@ -983,6 +1082,7 @@ function script.update(dt)
     local f = frame[i]
     if f.valid and f.ai then
       updateCar(i, dt, trackLen, startPhase, isRace)
+      if isRace then pitTick(i, dt) end
     end
   end
   if isRace then recTick(dt) end
@@ -1032,7 +1132,7 @@ local function driversTab()
     local pa, pb = ac.getCar(a.index).racePosition, ac.getCar(b.index).racePosition
     return pa < pb
   end)
-  ui.columns(4, false, 'drivers')
+  ui.columns(5, false, 'drivers')
   ui.setColumnWidth(0, 130)
   ui.setColumnWidth(1, 105)
   ui.setColumnWidth(2, 95)
@@ -1040,6 +1140,7 @@ local function driversTab()
   ui.text('Style') ui.nextColumn()
   ui.text('Now') ui.nextColumn()
   ui.text('Mistakes') ui.nextColumn()
+  ui.text('Pits') ui.nextColumn()
   for _, c in ipairs(list) do
     local p = c.p
     ui.text(p.name)
@@ -1055,6 +1156,8 @@ local function driversTab()
     ui.text(p.archetype) ui.nextColumn()
     ui.textColored(c.mood, moodColors[c.mood] or moodColors.calm) ui.nextColumn()
     ui.text(c.mistakes > 0 and string.format('%d (%s)', c.mistakes, c.lastMistake) or '-') ui.nextColumn()
+    local pp = c.pits
+    ui.text(pp and (pp.need > 0 and string.format('%d/%d', pp.done, pp.need) or tostring(pp.done)) or '-') ui.nextColumn()
   end
   ui.columns(1)
   ui.separator()
@@ -1109,6 +1212,15 @@ local function settingsTab()
   check('Override AI strength', 'paceOn')
   slider('##skill', 'skill', 0.8, 1.15, 'AI strength: %.2f')
   slider('##aggr', 'aggression', 0, 1, 'Aggression: %.2f')
+  ui.separator()
+  do
+    local n = math.floor((cfg.pitStops or 0) + 0.5)
+    local v, changed = ui.slider('##pits', n, 0, 5, n == 0 and 'Mandatory pit stops: none' or 'Mandatory pit stops: at least %.0f')
+    if changed then cfg.pitStops = math.floor(v + 0.5) end
+    if ui.itemHovered() then
+      ui.setTooltip('Races only. Each AI car makes at least this many pit stops (fuel, tyres, repairs by AC\'s pit crew),\neach driver timing them their own way. With none, AC decides. Cars may still stop more often\nfor fuel they cannot finish on or for heavy damage.')
+    end
+  end
   ui.separator()
   check('Personality mistakes (only when nobody is close)', 'mistakes')
   slider('##mist', 'mistakeScale', 0, 3, 'Mistake frequency: x%.1f')

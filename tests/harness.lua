@@ -84,6 +84,12 @@ physics = {
   setAIBrakeHint = function(i, v) check(v > 0.5 and v < 1.5, 'brake hint out of range: ' .. v); physCall('setAIBrakeHint', i, v).ctrlBrake = v end,
   setAIBrakeMistake = function(i, t) physCall('setAIBrakeMistake', i, t).mistakeT = t end,
   setAITractionMistake = function(i, t, sev) physCall('setAITractionMistake', i, t, sev).mistakeT = t end,
+  setAIPitStopRequest = function(i, v)
+    local c = physCall('setAIPitStopRequest', i)
+    check(v == true, 'only pit requests expected, never blocking AC\'s own stops')
+    c.isRequestingPitStop, c.isAIGoingToPits = true, true
+    W.pitRequests[#W.pitRequests + 1] = { car = i, t = W.sim.time }
+  end,
 }
 
 ac = {
@@ -96,6 +102,9 @@ ac = {
     return t
   end,
   getSim = function() return W.sim end,
+  getSession = function(idx)
+    return { laps = W.laps or 0, isTimedRace = W.minutes ~= nil, durationMinutes = W.minutes or 0 }
+  end,
   getCar = function(i) return W.cars[i] end,
   getDriverName = function(i) return W.cars[i] and W.cars[i].name end,
   worldCoordinateToTrack = function(pos)
@@ -177,6 +186,20 @@ local function stepCars(dt)
     local car = W.cars[i]
     local level = car.ctrlLevel or car.level
     local target = math.min(car.vmax * level, allowedSpeed(car.s % TRACK_L))
+    if car.isAIGoingToPits and not car.pitSpeed and not car.isInPitlane and (car.s % TRACK_L) > TRACK_L - 60 then
+      car.isInPitlane, car.isInPit, car.pitTimer = true, true, 12
+      W.pitVisits[#W.pitVisits + 1] = { car = i, lap = car.lapCount + 1, t = W.sim.time }
+    end
+    if car.pitTimer then
+      car.pitTimer = car.pitTimer - dt
+      if car.pitTimer <= 0 then
+        car.pitTimer = nil
+        car.isInPitlane, car.isInPit, car.isRequestingPitStop, car.isAIGoingToPits = false, false, false, false
+        car.s = math.floor(car.s / TRACK_L + 1) * TRACK_L + 20
+        car.v = 15
+        if car.damage then car.damage = { [0] = 0, 0, 0, 0, 0 } end
+      end
+    end
     if car.stop or car.isInPitlane then target = 0 end
     if car.pitSpeed then target = math.min(target, car.pitSpeed) end
     -- crude stand-in for AC's own awareness: match the speed of a car just ahead in the same lane
@@ -248,7 +271,8 @@ local function newWorld(specs, opts)
   opts = opts or {}
   W = {
     n = #specs, cars = {}, touched = {}, calls = {}, contacts = 0, contactLog = {}, inContact = {},
-    labels = 0, tooltips = 0, cfg = opts.cfg, saved = {},
+    labels = 0, tooltips = 0, cfg = opts.cfg, saved = {}, pitRequests = {}, pitVisits = {},
+    laps = opts.laps, minutes = opts.minutes,
     sim = {
       carsCount = #specs, isOnlineRace = false, isReplayActive = false, isPaused = false,
       raceSessionType = opts.session or 3, isSessionStarted = false, currentSessionIndex = 0,
@@ -600,6 +624,81 @@ scenario('car slowing for the pits is not treated as a crash', function()
   run(40, 0.05, function() if appCars()[2] and appCars()[2].plan == 'avoiding stopped car' then swerved = true end end)
   check(not swerved, 'swerved around a car that was only heading for the pits')
   check(W.contacts == 0, 'contact behind the pitting car: ' .. table.concat(W.contactLog, '; '))
+end)
+
+local function pitRace(cfg, opts)
+  local specs = { { name = 'Player', s = 0, v = 0, player = true, pit = true } }
+  local names = { 'Jean Ogier', 'Russell Gill', 'Eleonora Gecchele', 'Maximilian Koch', 'Dani Marti', 'Tom Hayes' }
+  for k = 1, #names do
+    specs[#specs + 1] = { name = names[k], s = -12 - k * 60, lat = 0, v = 0, vmax = 58, level = 0.9 }
+  end
+  opts.cfg = cfg
+  newWorld(specs, opts)
+  return #names
+end
+
+local function visitsBy(car)
+  local laps = {}
+  for _, v in ipairs(W.pitVisits) do if v.car == car then laps[#laps + 1] = v.lap end end
+  return laps
+end
+
+scenario('pit stops: none set means the app never sends a car in', function()
+  local n = pitRace({ pitStops = 0 }, { laps = 8 })
+  run(330)
+  check(#W.pitRequests == 0, 'the app asked for ' .. #W.pitRequests .. ' pit stops with none set')
+  check(#W.pitVisits == 0, 'a car pitted with none set')
+end)
+
+scenario('pit stops: every car makes at least the minimum, spread over the race', function()
+  local laps = 8
+  local n = pitRace({ pitStops = 2 }, { laps = laps })
+  local done = false
+  run(600, 0.05, function()
+    if done then return end
+    local all = true
+    for i = 1, n do if W.cars[i].s < laps * TRACK_L then all = false end end
+    done = all
+  end)
+  check(done, 'the race did not finish in time')
+  local firstLaps = {}
+  for i = 1, n do
+    local v = visitsBy(i)
+    local c = appCars()[i]
+    if ONLY ~= '' then print(string.format('      %-18s %-15s stops on lap %s', W.cars[i].name, c.p.archetype, table.concat(v, ', '))) end
+    check(#v >= 2, W.cars[i].name .. ' made ' .. #v .. ' stops, 2 required')
+    check(c.pits.done == #v, W.cars[i].name .. ': app counted ' .. c.pits.done .. ' stops, made ' .. #v)
+    for _, l in ipairs(v) do check(l >= 2 and l <= laps - 1, W.cars[i].name .. ' stopped on lap ' .. l .. ' (not lap 1 or the last lap)') end
+    check(v[2] > v[1], W.cars[i].name .. ' made both stops on the same lap')
+    firstLaps[v[1]] = true
+  end
+  local distinct = 0
+  for _ in pairs(firstLaps) do distinct = distinct + 1 end
+  check(distinct >= 2, 'every driver stopped on the same lap, no personal timing')
+  check(W.contacts == 0, 'contact around the stops: ' .. table.concat(W.contactLog, '; '))
+  local summary = W.saved['DOCS/logs/HumanAI-race-summary.txt']
+  W.hook.recSave()
+  summary = W.saved['DOCS/logs/HumanAI-race-summary.txt']
+  check(summary and summary:find('pit stops 2 of 2 required'), 'summary does not list the pit stops')
+end)
+
+scenario('pit stops: timed race gets its stop too', function()
+  local n = pitRace({ pitStops = 1 }, { minutes = 5 })
+  run(300)
+  for i = 1, n do
+    local v = visitsBy(i)
+    check(#v >= 1, W.cars[i].name .. ' made no stop in a timed race with 1 required')
+    check(#v <= 2, W.cars[i].name .. ' made ' .. #v .. ' stops, more than needed')
+  end
+end)
+
+scenario('pit stops: a badly damaged car comes in for repairs, even with none required', function()
+  local n = pitRace({ pitStops = 0 }, { laps = 8 })
+  W.cars[2].damage = { [0] = 80, 0, 0, 0, 0 }
+  run(160)
+  local v = visitsBy(2)
+  check(#v == 1, 'damaged car made ' .. #v .. ' stops, expected 1')
+  for i = 1, n do if i ~= 2 then check(#visitsBy(i) == 0, W.cars[i].name .. ' pitted without a reason') end end
 end)
 
 scenario('rain: earlier braking and more distance', function()

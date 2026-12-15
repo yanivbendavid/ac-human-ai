@@ -59,6 +59,8 @@ Within a type, every trait is varied at random, so no two drivers are the same:
 | Start reaction | 0.03 to 0.45 s reaction to the lights |
 | Stint | fast early, builds up, fades, or steady |
 
+**Mandatory pit stops (optional):** in Settings, set "Mandatory pit stops" from none to 5. Every AI car then makes at least that many stops in a race, timed in its own way: patient drivers run long, impatient ones stop early, and no stop falls on the first or last lap. AC's pit crew does the service (fuel, tyres, repairs), the same as for AC's own stops, and stops AC makes on its own count toward the minimum. With none set, AC decides. Either way a car can still come in for fuel it can't finish on or for heavy damage. The Drivers tab shows each car's stops, and the race summary lists the laps they were made on. This works in races with a set number of laps and in timed races.
+
 **Race recorder:** during every race the app writes `Documents/Assetto Corsa/logs/HumanAI-race.csv` (once a second for every AI car: speed, throttle limit, line, what the app was doing and why) and `HumanAI-race-summary.txt` (per driver: places gained, contacts, hard brakes, how often the throttle was cut and what the car spent its time doing). It's saved every 15 seconds, so a race you quit early is still recorded. Each race replaces the last one. It can be switched off in the Settings tab.
 
 **Moods and mistakes:** drivers get frustrated when stuck behind someone and come under pressure when someone is close behind. Mistakes match the driver: late brakers lock up, aggressive drivers get wheelspin, nervous ones hesitate and inconsistent ones run wide. For safety, mistakes only happen with space around the car and the player at least 40 m away.
@@ -79,7 +81,7 @@ Needs Custom Shaders Patch (built and tested on 0.3.2-preview2). Works in offlin
 
 ## Tests
 
-`tests/` holds an offline harness: it runs the app on [fengari](https://github.com/fengari-lua/fengari) (Lua in JavaScript) against mocked CSP functions and a simple simulated race. It checks a 16-car race with the UI (including how often the app lifts or brakes cars on its own), the start, following a car into a corner, two cars side by side, being held up behind a slower car, defending, how fast the field gets away at the start, a stalled car, blue flags, passing the player, autopilot, a car entering the pits, rain, driver names, personality variety and handing cars back to the stock AI.
+`tests/` holds an offline harness: it runs the app on [fengari](https://github.com/fengari-lua/fengari) (Lua in JavaScript) against mocked CSP functions and a simple simulated race. It checks a 16-car race with the UI (including how often the app lifts or brakes cars on its own), the start, following a car into a corner, two cars side by side, being held up behind a slower car, defending, how fast the field gets away at the start, a stalled car, blue flags, passing the player, autopilot, a car entering the pits, mandatory pit stops (none, two in a lap race, one in a timed race, a damaged car coming in), rain, driver names, personality variety and handing cars back to the stock AI.
 
 ```
 cd tests
