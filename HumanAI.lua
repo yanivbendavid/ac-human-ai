@@ -36,6 +36,7 @@ local cfg = ac.storage({
   mistakes = true,        -- personality-based mistakes, only when nobody is close
   mistakeScale = 1.0,     -- global mistake frequency multiplier
   debugLabels = false,    -- show each AI car's current plan above it in 3D
+  recorder = true,        -- write what the app does with every car to Documents/Assetto Corsa/logs
   seed = 1,               -- change to reshuffle personalities
   version = 1,
 }, 'humanai_')
@@ -305,14 +306,16 @@ end
 
 -- is the lane at lateral position `target` clear from just behind car i to past the car it wants to pass?
 -- `spare` is the extra clearance wanted (risk takers accept less, never less for the player)
-local function laneFree(i, blocker, target, halfW, gapAhead, trackLen, spare)
+-- `behind` (default 12 m) is how far back a car still counts; the player always counts from 12 m back.
+local function laneFree(i, blocker, target, halfW, gapAhead, trackLen, spare, behind)
   local f = frame[i]
   spare = spare or 0.5
   for k = 0, carsCount - 1 do
     local q = frame[k]
     if k ~= i and k ~= blocker and q.valid and not q.pit then
       local dk = wrap(q.prog - f.prog) * trackLen
-      if dk > -12 and dk < gapAhead + 20 then
+      local back = q.player and 12 or (behind or 12)
+      if dk > -back and dk < gapAhead + 20 then
         local qW = cars[k] and cars[k].width or 1.9
         local m = halfW + qW * 0.5 + (q.player and (0.5 + cfg.playerMargin) or spare)
         if math.abs(q.lat - target) < m then return false end
@@ -347,7 +350,10 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
 
   -- contact statistics (edge triggered, car vs car only)
   local touching = car.collidedWith > 0
-  if touching and not c.inContact then stats.contacts = stats.contacts + 1 end
+  if touching and not c.inContact then
+    stats.contacts = stats.contacts + 1
+    c.contactsN = (c.contactsN or 0) + 1
+  end
   c.inContact = touching
 
   if f.pit then
@@ -387,13 +393,11 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
     physics.setAIBrakeHint(i, base[i].brake * (p.braking + c.frustration * p.temper * 0.01 + attackLunge - rainCare))
   end
 
-  local aggr = clamp(p.aggr * (cfg.aggression / 0.7) + c.frustration * p.temper * 0.25, 0, 0.95)
+  local aggr = clamp((0.3 + p.aggr * 0.65) * (cfg.aggression / 0.7) + c.frustration * p.temper * 0.25, 0, 0.95)
   if c.mood == 'attacking' then aggr = clamp(aggr + p.overtaking * 0.1, 0, 0.95) end
   local caution = cfg.caution * (1.1 - p.aggr * 0.4) * (1.1 - p.risk * 0.25) * (1 + wet * 0.5 * (1 - p.risk))
-  if startPhase and cfg.startSafety then
-    aggr = aggr * 0.8
-    caution = math.max(caution, 1.1)
-  end
+  -- a little more room in the first-lap pack (AC's own following distance), but no less aggression
+  if startPhase and cfg.startSafety then caution = math.max(caution, 1.1) end
 
   -- next corner: which side is the inside and how far away
   local inside, cornerDist, cornerL, cornerR = cornerInside(i, f.prog, trackLen)
@@ -457,7 +461,8 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
 
         -- stopped or very slow car ahead (spin, crash, stall). A car slowing down for the pit
         -- entry is not a hazard: it's handled like any slower car below.
-        local stopped = o.speed < 8 and f.speed > 8 and (raceTime > 6 or closing > 6) and not (o.pitBound and o.speed > 3)
+        local stopped = f.speed > 8 and not (o.pitBound and o.speed > 3)
+          and ((raceTime > 10 and o.speed < 8) or o.speed < 3)
         if stopped then
           if math.abs(latDiff) < halfW + oW * 0.5 + 1.5 + extra then
             local leftRoom = f.sideL + o.lat
@@ -479,15 +484,17 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
             lift(0.5, 'too close to you into the braking zone')
             caution = math.max(caution, 1.8)
           end
-          if closing > 0.3 then
+          local inLine = math.abs(latDiff) < halfW + oW * 0.5 + 0.3 + extra   -- would actually hit it
+          if closing > 0.3 and inLine then
             local ttc = gap / closing
             -- emergency brake when the gap is about to be smaller than the distance needed to
             -- scrub off the speed difference (plus a margin, bigger behind the player and in the wet)
             local decel = 7 - wet * 2.5
-            local needed = closing * closing / (2 * decel) + (isPlayer and 6 or 3)
-            if gap < needed * 1.15 then
+            local needed = closing * closing / (2 * decel)
+            if isPlayer then needed = (needed + 6) * 1.15 else needed = needed * 1.1 + 1.5 end
+            if gap < needed then
               lift(0, 'emergency braking')
-              hazardBrake = true
+              if isPlayer or closing > 4 or gap < 1.5 then hazardBrake = true end
             end
             if isPlayer then
               local headway = gap / math.max(f.speed, 1)
@@ -537,11 +544,14 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
     end
   end
 
-  -- side by side: stay where we are if that leaves everyone their room, otherwise move the least
-  -- needed. Boxed in between two cars: take the middle and drop back out of the sandwich.
+  -- side by side: drive as close to the racing line as the cars alongside allow. When the line
+  -- itself leaves them their room, AC keeps driving its own line (holding a fixed spot across the
+  -- track would make the car slow through the corners). Boxed in between two cars: take the
+  -- middle and drop back out of the sandwich.
   if sideLo > -1e8 or sideHi < 1e8 then
     if sideLo <= sideHi then
-      want(clamp(f.lat, sideLo, sideHi), 3, 'side by side, giving room')
+      local target = clamp(0, sideLo, sideHi)
+      if math.abs(target) > 0.05 or c.offsetActive then want(target, 3, 'side by side, giving room') end
     elseif sideLo - sideHi < 0.8 then
       want((sideLo + sideHi) * 0.5, 3, 'three wide, keeping to the middle')  -- tight, still a safe gap each side
     else
@@ -607,7 +617,13 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
     if isRace and (f.dist - o.dist > 0.5 or o.pitBound) then
       needClosing, passGap, lapping = 0, passGap + 20, true
     end
-    local wantsPass = (followClosing > needClosing and followGap < passGap) or (c.frustration > 0.5 and followGap < 20)
+    -- held up: sitting right behind at the same speed means they are slower than we would go
+    -- (AC's AI matches the speed of the car ahead, so there is no closing speed to go by)
+    if followGap < 25 and math.abs(followClosing) < 2 then c.heldT = (c.heldT or 0) + dt
+    else c.heldT = math.max(0, (c.heldT or 0) - dt * 2) end
+    local heldUp = c.heldT > 0.8 + p.patience * 2.5 * (1 + wet)
+    local wantsPass = (followClosing > needClosing and followGap < passGap) or (heldUp and followGap < 25)
+      or (c.frustration > 0.5 and followGap < 20)
     local side = 0
     if cfg.overtake and racing and wantsPass and not squeezed then
       -- safe drivers want a full car width plus room; risk takers squeeze through tighter gaps (never against the player)
@@ -653,13 +669,15 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
     end
   else
     c.passTarget, c.passSide = -1, 0
+    c.heldT = 0
   end
 
   -- defending: one move to cover the inside of the next corner when someone attacks from behind.
   -- Never when the attacker is already alongside, never into an occupied lane, never against a car
   -- that is lapping us, and against the player only when the move is made early (player more than 15 m back).
   local defending = false
-  if attacker >= 0 and racing and not hunting and not startPhase and p.defending > 0.35 then
+  local defendZone = cornerDist > 15 and cornerDist < f.speed * f.speed / 14 + 60
+  if attacker >= 0 and racing and not hunting and not startPhase and p.defending > 0.35 and defendZone then
     local isPlayer = frame[attacker].player
     if attackerAlongside or (isPlayer and attackerDist < 15) then
       c.defendDir = c.defendDir or 0  -- keep whatever line we already have, no more moves
@@ -765,7 +783,7 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
     if c.offsetHold <= 0 then
       local back = (cornerDist < 50) and 2.5 or 1.0
       local nextOffset = c.offset - clamp(c.offset, -back * dt, back * dt)
-      if laneFree(i, -1, nextOffset, halfW, -12, trackLen, 0.3) then  -- cars from 12 m behind to 8 m ahead
+      if laneFree(i, -1, nextOffset, halfW, -12, trackLen, 0.3, c.length + 1) then  -- only cars beside us block it
         c.offset = nextOffset  -- ease back to the racing line
         plan = plan or 'back to racing line'
       elseif cornerDist < 120 and (c.offset < -cornerL + halfW + 0.3 or c.offset > cornerR - halfW - 0.3) then
@@ -808,6 +826,7 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
     physics.setAIStopCounter(i, 0.25)
     c.brakeCooldown = 0.3
     stats.brakes = stats.brakes + 1
+    c.brakesN = (c.brakesN or 0) + 1
   end
 
   physics.setAIAggression(i, aggr)
@@ -826,7 +845,86 @@ local function updateCar(i, dt, trackLen, startPhase, isRace)
   elseif follow >= 0 and followGap < 40 then c.mood = 'following'
   else c.mood = 'calm' end
   c.plan = plan or 'AC driving on its own'
+  c.followGap = follow >= 0 and followGap or nil
+  -- totals for the race recorder
+  c.tally = c.tally or {}
+  c.tally[c.plan] = (c.tally[c.plan] or 0) + dt
+  c.driveTotal = (c.driveTotal or 0) + dt
+  if c.throttle < 0.9 then c.liftTotal = (c.liftTotal or 0) + dt end
 end
+
+-- race recorder -----------------------------------------------------------------
+-- Once a second, one line per AI car to Documents/Assetto Corsa/logs/HumanAI-race.csv, plus a
+-- per-driver summary in HumanAI-race-summary.txt. Saved every 15 s, so a race that was quit
+-- early is still there. Only race sessions are recorded; each race replaces the last one.
+local VERSION = '1.4.0'
+local rec = { lines = {}, t = 0, saveT = 0 }
+local recHeader = 'time_s,car,driver,type,lap,position,kmh,throttle_limit,line_m,plan,lift_reason,mood,gap_ahead_m,held_up_s,contact'
+
+local function recFolder()
+  if not (ac.getFolder and ac.FolderID and io and io.saveAsync) then return nil end
+  local ok, dir = pcall(ac.getFolder, ac.FolderID.ACDocuments)
+  if not ok or type(dir) ~= 'string' or dir == '' then return nil end
+  return dir .. '/logs/'
+end
+
+local function csv(v)
+  v = tostring(v == nil and '' or v):gsub('"', "'")
+  if v:find(',') then return '"' .. v .. '"' end
+  return v
+end
+
+local function recSave()
+  local dir = recFolder()
+  if not dir or #rec.lines == 0 then return end
+  pcall(io.saveAsync, dir .. 'HumanAI-race.csv', recHeader .. '\n' .. table.concat(rec.lines, '\n') .. '\n')
+  local list = {}
+  for i, c in pairs(cars) do if c.driveTotal and c.driveTotal > 0 then list[#list + 1] = { i = i, c = c } end end
+  table.sort(list, function(a, b) return (a.c.lastPos or 99) < (b.c.lastPos or 99) end)
+  local out = { string.format('Human AI %s race recorder: %d cars, %.0f s of racing, %d car contacts, %d hard brakes, %d mistakes',
+    VERSION, #list, raceTime, stats.contacts, stats.brakes, stats.mistakes), '' }
+  for _, e in ipairs(list) do
+    local c = e.c
+    local plans = {}
+    for k, v in pairs(c.tally or {}) do plans[#plans + 1] = { k, v } end
+    table.sort(plans, function(a, b) return a[2] > b[2] end)
+    local top = {}
+    for k = 1, math.min(5, #plans) do top[#top + 1] = string.format('%s %.0f%%', plans[k][1], plans[k][2] / c.driveTotal * 100) end
+    out[#out + 1] = string.format('P%-2d %-24s %-15s places gained %d, contacts %d, hard brakes %d, throttle cut %.0f%% of the time, mistakes %d',
+      c.lastPos or 0, c.p.name, c.p.archetype, c.gained or 0, c.contactsN or 0, c.brakesN or 0,
+      (c.liftTotal or 0) / c.driveTotal * 100, c.mistakes or 0)
+    out[#out + 1] = '      ' .. table.concat(top, ', ')
+  end
+  pcall(io.saveAsync, dir .. 'HumanAI-race-summary.txt', table.concat(out, '\n') .. '\n')
+end
+
+local function recTick(dt)
+  if not cfg.recorder then return end
+  rec.t = rec.t + dt
+  if rec.t >= 1 then
+    rec.t = rec.t - 1
+    for i, c in pairs(cars) do
+      local f = frame[i]
+      if f and f.valid and f.ai and f.car then
+        local car = f.car
+        local pos = car.racePosition
+        if c.lastPos and pos and pos > 0 and pos < c.lastPos then c.gained = (c.gained or 0) + (c.lastPos - pos) end
+        if pos and pos > 0 then c.lastPos = pos end
+        if #rec.lines < 100000 then
+          rec.lines[#rec.lines + 1] = table.concat({
+            string.format('%.0f', raceTime), i, csv(c.p.name), csv(c.p.archetype), car.lapCount, pos or '',
+            string.format('%.0f', f.speed * 3.6), string.format('%.2f', c.throttle),
+            c.offsetActive and string.format('%.1f', c.offset) or 'own', csv(c.plan), csv(c.liftWhy or ''), csv(c.mood),
+            c.followGap and string.format('%.0f', c.followGap) or '', string.format('%.1f', c.heldT or 0), c.inContact and 1 or 0,
+          }, ',')
+        end
+      end
+    end
+  end
+  rec.saveT = rec.saveT + dt
+  if rec.saveT >= 15 then rec.saveT = 0; recSave() end
+end
+
 
 function script.update(dt)
   if sim.isOnlineRace then status = 'Off: online race' return end
@@ -841,6 +939,8 @@ function script.update(dt)
   end
 
   if sim.currentSessionIndex ~= sessionIndex then
+    if #rec.lines > 0 then recSave() end
+    rec.lines, rec.t, rec.saveT = {}, 0, 0
     sessionIndex = sim.currentSessionIndex
     raceTime = 0
     wasStarted = false
@@ -854,7 +954,7 @@ function script.update(dt)
 
   if not sim.isSessionStarted then
     -- on the grid: remember each car's lane
-    if wasStarted then stats = { contacts = 0, brakes = 0, mistakes = 0 } end  -- restart
+    if wasStarted then stats = { contacts = 0, brakes = 0, mistakes = 0 }; rec.lines = {} end  -- restart
     raceTime = 0
     wasStarted = false
     for i = 0, carsCount - 1 do
@@ -865,8 +965,8 @@ function script.update(dt)
         c.travelled = 0
         c.mistakes, c.lastMistake, c.stuck, c.frustration = 0, '', 0, 0
         if cfg.startSafety and isRace then
-          physics.setAICaution(i, 1.2)
-          physics.setAIAggression(i, clamp(c.p.aggr * (cfg.aggression / 0.7) * 0.8, 0, 0.95))
+          physics.setAICaution(i, 1.1)
+          physics.setAIAggression(i, clamp((0.3 + c.p.aggr * 0.65) * (cfg.aggression / 0.7), 0, 0.95))
           applied = true
         end
       end
@@ -885,6 +985,7 @@ function script.update(dt)
       updateCar(i, dt, trackLen, startPhase, isRace)
     end
   end
+  if isRace then recTick(dt) end
   applied = true
   status = startPhase and string.format('Start phase (%.0fs left)', cfg.startSeconds - raceTime) or 'Racing'
   if wetness > 0.05 then status = status .. string.format(' (wet %d%%)', math.floor(wetness * 100 + 0.5)) end
@@ -1012,6 +1113,8 @@ local function settingsTab()
   check('Personality mistakes (only when nobody is close)', 'mistakes')
   slider('##mist', 'mistakeScale', 0, 3, 'Mistake frequency: x%.1f')
   ui.separator()
+  check('Record races (Documents/Assetto Corsa/logs/HumanAI-race.csv)', 'recorder')
+  ui.separator()
   ui.textWrapped('Changes apply live. Untick Enabled to give the cars back to the stock AI.')
 end
 
@@ -1041,6 +1144,7 @@ end
 
 -- test hook: only used by the offline test harness (tests/harness.lua), never set inside the game
 if __HUMANAI_TEST then
+  __HUMANAI_TEST.recSave = recSave
   __HUMANAI_TEST.cars = function() return cars end
   __HUMANAI_TEST.cleanName = cleanName
   __HUMANAI_TEST.archetypes = archetypes

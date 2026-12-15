@@ -116,7 +116,12 @@ ac = {
     return vec2(best, 90 * dir)
   end,
   INIConfig = { carData = function(i, f) return { get = function(self, s, k, d) return d end } end },
+  FolderID = { ACDocuments = 3 },
+  getFolder = function(id) return 'DOCS' end,
 }
+
+io = io or {}
+io.saveAsync = function(name, data) check(type(data) == 'string', 'saveAsync needs a string'); W.saved[name] = data end
 
 local uiStub = {
   slider = function(label, v) return v, false end,
@@ -149,7 +154,7 @@ local function newCar(i, spec)
     player = spec.player or false, stop = spec.stop or false, pitSpeed = spec.pitSpeed,
     ctrlThrottle = 1, stopCounter = 0, ctrlCaution = 1,
     -- fields the app reads
-    isActive = true, isRetired = false, isInPitlane = false, isInPit = false,
+    isActive = true, isRetired = false, isInPitlane = spec.pit or false, isInPit = spec.pit or false,
     isAIControlled = spec.autopilot or not spec.player, isUserControlled = spec.player and not spec.autopilot or false,
     isAIGoingToPits = spec.pitSpeed ~= nil, isRequestingPitStop = false,
     aabbSize = vec3(1.9, 1.3, 4.5),
@@ -172,12 +177,12 @@ local function stepCars(dt)
     local car = W.cars[i]
     local level = car.ctrlLevel or car.level
     local target = math.min(car.vmax * level, allowedSpeed(car.s % TRACK_L))
-    if car.stop then target = 0 end
+    if car.stop or car.isInPitlane then target = 0 end
     if car.pitSpeed then target = math.min(target, car.pitSpeed) end
     -- crude stand-in for AC's own awareness: match the speed of a car just ahead in the same lane
     for j = 0, W.n - 1 do
       local o = W.cars[j]
-      if j ~= i then
+      if j ~= i and not o.isInPitlane then
         local d = signedWrap(o.s - car.s)
         if d > 0 and d < 10 * car.ctrlCaution and math.abs(o.lat - car.lat) < 2.2 then
           target = math.min(target, o.v)
@@ -210,11 +215,14 @@ local function stepCars(dt)
     for j = i + 1, W.n - 1 do
       local a, b = W.cars[i], W.cars[j]
       local d = signedWrap(b.s - a.s)
+      if a.isInPitlane or b.isInPitlane then d = 1e9 end
       local key = i .. '-' .. j
       if math.abs(d) < 4.5 and math.abs(a.lat - b.lat) < 1.9 then
         if not W.inContact[key] then
           W.contacts = W.contacts + 1
-          W.contactLog[#W.contactLog + 1] = string.format('t=%.1f %s / %s', W.sim.time, a.name, b.name)
+          local function pl(c) local x = W.hook and W.hook.cars and W.hook.cars()[c.index]; return x and (x.plan .. (x.liftWhy and ('/' .. x.liftWhy) or '')) or (c.player and 'player' or '-') end
+          W.contactLog[#W.contactLog + 1] = string.format('t=%.1f %s (s=%.0f lat=%+.1f v=%.1f %s) / %s (s=%.0f lat=%+.1f v=%.1f %s)', W.sim.time,
+            a.name, a.s % TRACK_L, a.lat, a.v, pl(a), b.name, b.s % TRACK_L, b.lat, b.v, pl(b))
         end
         W.inContact[key] = true
         a.collidedWith, b.collidedWith = j + 1, i + 1
@@ -240,7 +248,7 @@ local function newWorld(specs, opts)
   opts = opts or {}
   W = {
     n = #specs, cars = {}, touched = {}, calls = {}, contacts = 0, contactLog = {}, inContact = {},
-    labels = 0, tooltips = 0, cfg = opts.cfg,
+    labels = 0, tooltips = 0, cfg = opts.cfg, saved = {},
     sim = {
       carsCount = #specs, isOnlineRace = false, isReplayActive = false, isPaused = false,
       raceSessionType = opts.session or 3, isSessionStarted = false, currentSessionIndex = 0,
@@ -353,12 +361,24 @@ scenario('smoke race with UI', function()
     end
   end)
   local withApp, distApp, passesApp = W.contacts, raceMetrics(), passes
+  if ONLY ~= '' then for _, l in ipairs(W.contactLog) do print('   ' .. l) end end
   print(string.format('      after the start: throttle cut %.1f%% of the time, forced braking %.1f%%', lifted / samples * 100, forced / samples * 100))
   local parts = {}
   for r, n in pairs(why) do parts[#parts + 1] = string.format('%s %.1f%%', r, n / samples * 100) end
   table.sort(parts)
   if #parts > 0 then print('      lift reasons: ' .. table.concat(parts, ', ')) end
   check(W.labels > 0, 'no 3D labels drawn')
+  -- race recorder: a line per car per second, and a summary naming every driver
+  local log, summary = W.saved['DOCS/logs/HumanAI-race.csv'], W.saved['DOCS/logs/HumanAI-race-summary.txt']
+  check(log and summary, 'race recorder wrote nothing')
+  local lines = select(2, log:gsub('\n', ''))
+  check(lines > 15 * 150, 'race recorder has only ' .. lines .. ' lines')
+  check(log:sub(1, 7) == 'time_s,', 'race recorder header missing')
+  for i = 1, W.n - 1 do
+    local nm = appCars()[i].p.name
+    check(summary:find(nm, 1, true), 'summary is missing ' .. nm)
+  end
+  if ONLY ~= '' then print(summary) end
   check(W.tooltips > 0, 'no tooltips drawn')
   check(movingAt8 == 0, movingAt8 .. ' cars still crawling 8 s after the start')
   local plans = {}
@@ -413,9 +433,9 @@ end)
 
 scenario('backmarker lets the leader by (blue flag)', function()
   newWorld({
-    { name = 'Player', s = -300, v = 20, vmax = 22, player = true },
+    { name = 'Player', s = 0, v = 0, player = true, pit = true },
     { name = 'Leader', s = 3 * TRACK_L + 1100, v = 40, vmax = 70, level = 1 },
-    { name = 'Backmarker', s = 2 * TRACK_L + 1350, v = 30, vmax = 52, level = 0.88 },
+    { name = 'Backmarker', s = 2 * TRACK_L + 1220, v = 30, vmax = 52, level = 0.88 },
   })
   -- make the backmarker the hardest case: a strong defender
   run(0.5, 0.05)
@@ -469,10 +489,79 @@ scenario('side by side: cars hold their lanes, no drift to the edges', function(
   run(5, 0.05, function()
     local a, b = W.cars[1], W.cars[2]
     if math.abs(signedWrap(a.s - b.s)) < 6 then maxLat = math.max(maxLat, math.abs(a.lat), math.abs(b.lat)) end
+    if ONLY ~= '' and math.floor(W.sim.time * 20 + 0.5) % 5 == 0 then
+      print(string.format('  t=%4.2f ds=%5.1f L s=%5.0f lat=%+.2f %s | R lat=%+.2f %s', W.sim.time, signedWrap(a.s - b.s), a.s, a.lat, appCars()[1].plan, b.lat, appCars()[2].plan))
+    end
   end)
   print(string.format('      furthest from the line while alongside: %.2f m', maxLat))
   check(W.contacts == 0, 'contact side by side')
-  check(maxLat < 2.6, string.format('cars drifted %.1f m off the line while alongside', maxLat))
+  -- one car may keep the racing line and the other sit one safe lane (about 2.8 m) beside it;
+  -- the edge of the track is 5 m away, so anything past 3.3 m is drifting
+  check(maxLat < 3.3, string.format('cars drifted %.1f m off the line while alongside', maxLat))
+  check(math.abs(W.cars[1].lat - W.cars[2].lat) > 1.9 + 0.5, 'cars squeezed together')
+end)
+
+scenario('held up behind a slower car: goes around it', function()
+  -- the stand-in AI, like AC's, slows to the speed of a car just ahead in its lane, so there is
+  -- no closing speed: the app has to notice it is being held up and go for the pass
+  newWorld({
+    { name = 'Player', s = 0, v = 0, player = true, pit = true },
+    { name = 'Slow Car', s = 1030, v = 44, vmax = 46, level = 0.9 },
+    { name = 'Quick Car', s = 1000, v = 44, vmax = 62, level = 1 },
+  })
+  local passedAt
+  run(40, 0.05, function(t)
+    if not passedAt and signedWrap(W.cars[2].s - W.cars[1].s) > 6 then passedAt = t end
+    if ONLY ~= '' and math.floor(t * 20 + 0.5) % 20 == 0 then
+      local q, c = W.cars[2], appCars()[2]
+      local sl, sc = W.cars[1], appCars()[1]
+      print(string.format('  t=%4.1f s=%5.0f gap=%5.1f | quick v=%4.1f lat=%+.1f thr=%.2f stop=%.2f lvl=%.3f %s [%s] | slow v=%4.1f lat=%+.1f thr=%.2f stop=%.2f lvl=%.3f %s [%s]', t, q.s % 2000, signedWrap(sl.s - q.s), q.v, q.lat, q.ctrlThrottle, q.stopCounter, q.ctrlLevel or 0, c.plan, c.liftWhy or '', sl.v, sl.lat, sl.ctrlThrottle, sl.stopCounter, sl.ctrlLevel or 0, sc.plan, sc.liftWhy or ''))
+    end
+  end)
+  print(string.format('      quick car got past after %s', passedAt and string.format('%.1f s', passedAt) or 'never'))
+  check(passedAt and passedAt < 15, 'quick car stayed stuck behind the slow car')
+  check(W.contacts == 0, 'contact while passing: ' .. table.concat(W.contactLog, '; '))
+end)
+
+scenario('defending: one move into the braking zone, not a whole lap off line', function()
+  newWorld({
+    { name = 'Player', s = 0, v = 0, player = true, pit = true },
+    { name = 'Defender Car', s = 1030, v = 44, vmax = 50, level = 1 },
+    { name = 'Attacker Car', s = 1015, v = 44, vmax = 50, level = 1 },
+  }, { cfg = { overtake = false } })
+  run(0.5, 0.05)
+  appCars()[1].p.defending = 0.95
+  local off, samples = 0, 0
+  run(100, 0.05, function()
+    local gap = signedWrap(W.cars[1].s - W.cars[2].s)
+    if W.sim.time > 42 and gap > 0 and gap < 40 then  -- after the start phase (no defending then)
+      samples = samples + 1
+      if math.abs(W.cars[1].ctrlOffset or 0) > 0.5 then off = off + 1 end
+    end
+    if ONLY ~= '' and math.floor(W.sim.time * 20 + 0.5) % 10 == 0 and W.sim.time > 40 and W.sim.time < 75 then
+      local dc, ac2 = appCars()[1], appCars()[2]
+      print(string.format('  t=%4.1f s=%5.0f gap=%5.1f def off=%+.2f lat=%+.1f %s | att lat=%+.1f %s', W.sim.time, W.cars[1].s % 2000, gap, W.cars[1].ctrlOffset or 0, W.cars[1].lat, dc.plan, W.cars[2].lat, ac2.plan))
+    end
+  end)
+  print(string.format('      defender off its line %.0f%% of the time with the attacker close', off / math.max(samples, 1) * 100))
+  check(samples > 200, 'attacker never stayed close')
+  check(off / samples < 0.35, string.format('defender spent %.0f%% of the time off its line', off / samples * 100))
+end)
+
+scenario('start: the field gets away as quickly as stock AI', function()
+  local function fieldDistance()
+    local d = 0
+    for i = 1, W.n - 1 do d = d + W.cars[i].s end
+    return d / (W.n - 1)
+  end
+  newWorld(gridSpecs(16, 7), { cfg = { enabled = false } })
+  run(26, 0.05)
+  local stock = fieldDistance()
+  newWorld(gridSpecs(16, 7))
+  run(26, 0.05)
+  local app = fieldDistance()
+  print(string.format('      average distance 25 s after the start: %.0f m with the app, %.0f m stock (%.1f%%)', app, stock, app / stock * 100))
+  check(app > stock * 0.98, 'the field is slower off the line with the app')
 end)
 
 scenario('player gets extra room when passed', function()
